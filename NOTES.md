@@ -685,3 +685,14 @@ transferToImageBitmap (phone default, by user agent), 0 = GPU->CPU readback.
 Phones showed one picture every few seconds with sound at full speed: an
 off-page WebGPU canvas seems to update only when composited. Mode 2 takes the
 frame explicitly. Untestable headless (SwiftShader returns black for 1 and 2).
+
+## TODO (stubbed, not started)
+- Shader conversion (GLSL->WGSL via naga) off the GPU thread: translate in a
+  Web Worker, skip GX draws until the module is ready (utility shaders stay
+  synchronous). Removes the first-time stall when a new effect appears.
+- Background CPU block compilation: keep interpreting a block until its wasm
+  module compiles asynchronously, then switch. Smooths warm-up (TP gets faster
+  the longer it runs).
+- Shader precompile before start: turn on dolphin_wait_for_shaders only when a
+  GZ2E01.uidcache-style list exists, report progress to the page, add a console
+  command to download a game's list so lists can be bundled with the site.
