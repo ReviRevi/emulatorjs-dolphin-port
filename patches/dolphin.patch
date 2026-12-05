@@ -586,21 +586,22 @@ index 5761687..dc4a1c8 100644
  PRIVATE
    FatFs
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
-index 4f70022..5be592d 100644
+index 4f70022..7cce034 100644
 --- a/Source/Core/Core/Core.cpp
 +++ b/Source/Core/Core/Core.cpp
-@@ -3,6 +3,10 @@
+@@ -3,6 +3,11 @@
  
  #include "Core/Core.h"
  
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
++#include <emscripten/threading.h>
 +#endif
 +
  #include <algorithm>
  #include <atomic>
  #include <functional>
-@@ -456,6 +460,17 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
+@@ -456,6 +461,17 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
  
      CPUSetInitialExecutionState(system);
  
@@ -618,7 +619,7 @@ index 4f70022..5be592d 100644
      system.GetCPU().Run();
  
      system.GetPowerPC().InjectExternalCPUCore(nullptr);
-@@ -951,8 +966,15 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
+@@ -951,8 +967,19 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
    if (wait_for_completion)
    {
      // Periodically yield to the UI thread, so we don't deadlock.
@@ -626,6 +627,10 @@ index 4f70022..5be592d 100644
      while (!cpu_thread_job_finished.WaitFor(std::chrono::milliseconds(10)))
 +    {
        Host_YieldToUI();
++#ifdef __EMSCRIPTEN__
++      if (emscripten_is_main_runtime_thread())
++        emscripten_main_thread_process_queued_calls();
++#endif
 +#ifdef __EMSCRIPTEN__
 +      if ((waited_ms += 10) == 2000)
 +        EM_ASM({ console.warn('[dolphin] watchdog: a CPU-thread job has not finished after 2 s'); console.trace(); });
@@ -652,7 +657,7 @@ index f0c62d4..158d4ac 100644
        }
      }
 diff --git a/Source/Core/Core/HW/CPU.cpp b/Source/Core/Core/HW/CPU.cpp
-index c84e082..07a7e11 100644
+index c84e082..7baea7c 100644
 --- a/Source/Core/Core/HW/CPU.cpp
 +++ b/Source/Core/Core/HW/CPU.cpp
 @@ -3,6 +3,11 @@
@@ -675,7 +680,7 @@ index c84e082..07a7e11 100644
  #include "VideoCommon/Fifo.h"
  #ifdef __LIBRETRO__
  #include "VideoCommon/AsyncRequests.h"
-@@ -259,6 +265,49 @@ void CPUManager::RunAdjacentSystems(bool running)
+@@ -259,6 +265,52 @@ void CPUManager::RunAdjacentSystems(bool running)
      AudioCommon::SetSoundStreamRunning(m_system, running);
  }
  
@@ -703,6 +708,9 @@ index c84e082..07a7e11 100644
 +      else
 +      {
 +        m_state_cpu_idle_cvar.wait_for(state_lock, std::chrono::milliseconds(2));
++        state_lock.unlock();
++        emscripten_main_thread_process_queued_calls();
++        state_lock.lock();
 +      }
 +      if (!warned && emscripten_get_now() - t0 > 2000)
 +      {
@@ -725,7 +733,7 @@ index c84e082..07a7e11 100644
  void CPUManager::Stop()
  {
    // Change state and wait for it to be acknowledged.
-@@ -282,6 +331,14 @@ bool CPUManager::IsStepping() const
+@@ -282,6 +334,14 @@ bool CPUManager::IsStepping() const
    return m_state == State::Stepping;
  }
  
@@ -740,7 +748,7 @@ index c84e082..07a7e11 100644
  State CPUManager::GetState() const
  {
    return m_state;
-@@ -337,10 +394,7 @@ void CPUManager::SetStepping(bool stepping)
+@@ -337,10 +397,7 @@ void CPUManager::SetStepping(bool stepping)
      SetStateLocked(State::Stepping);
  
      if (!Core::IsCPUThread())
@@ -752,7 +760,7 @@ index c84e082..07a7e11 100644
  
      RunAdjacentSystems(false);
    }
-@@ -387,10 +441,7 @@ bool CPUManager::PauseAndLock()
+@@ -387,10 +444,7 @@ bool CPUManager::PauseAndLock()
    const bool was_unpaused = m_state == State::Running;
    SetStateLocked(State::Stepping);
  
@@ -4794,7 +4802,7 @@ index 159e6a6..361c500 100644
    Boot.cpp
    Host.cpp
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667..184f47b 100644
+index 97ba667..21d067e 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,11 @@
@@ -4836,7 +4844,7 @@ index 97ba667..184f47b 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,10 +561,46 @@ void retro_run(void)
+@@ -541,10 +561,49 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -4851,7 +4859,10 @@ index 97ba667..184f47b 100644
 +    auto& cpu = system.GetCPU();
 +    const double t0 = emscripten_get_now();
 +    while (!(cpu.IsStepping() && cpu.IsCPUThreadIdle()) && emscripten_get_now() - t0 < 100.0)
++    {
++      emscripten_main_thread_process_queued_calls();
 +      emscripten_thread_sleep(0.25);
++    }
 +    const int wh = WGPU::MainPresent(
 +        static_cast<unsigned>(Libretro::Video::hw_render.get_current_framebuffer()));
 +    if (wh)
@@ -4883,7 +4894,7 @@ index 97ba667..184f47b 100644
    }
    else
    {
-@@ -552,32 +608,62 @@ void retro_run(void)
+@@ -552,32 +611,62 @@ void retro_run(void)
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -4960,7 +4971,7 @@ index 97ba667..184f47b 100644
    return size;
  }
  
-@@ -586,27 +672,10 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +675,10 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -4991,7 +5002,7 @@ index 97ba667..184f47b 100644
    return true;
  }
  
-@@ -615,27 +684,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +687,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -8521,23 +8532,24 @@ index deb005b..65a1ea1 100644
  #endif
  
 diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
-index 42e3362..a9434ec 100644
+index 42e3362..b4f283f 100644
 --- a/Source/Core/VideoCommon/Fifo.cpp
 +++ b/Source/Core/VideoCommon/Fifo.cpp
-@@ -3,6 +3,12 @@
+@@ -3,6 +3,13 @@
  
  #include "VideoCommon/Fifo.h"
  
 +#include "Common/Timer.h"
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
++#include <emscripten/threading.h>
 +#endif
 +#include "Core/HW/CPU.h"
 +
  #include <atomic>
  #include <cstring>
  
-@@ -296,11 +302,45 @@ void FifoManager::ResetVideoBuffer()
+@@ -296,11 +303,54 @@ void FifoManager::ResetVideoBuffer()
  // Purpose: Keep the Core HW updated about the CPU-GPU distance
  void FifoManager::RunGpuLoop()
  {
@@ -8547,10 +8559,19 @@ index 42e3362..a9434ec 100644
 +#endif
    m_gpu_mainloop.Run(
        [this] {
++#ifdef __EMSCRIPTEN__
++        // Calls other threads proxied to the browser's main thread (file
++        // system access from the DVD/memory card threads, ...) only run when
++        // this thread processes them. Blocked in this loop it otherwise
++        // wouldn't, and a thread waiting on such a call never ends the frame
++        // (the tab used to lock up at loads; now caught by the watchdog).
++        if (emscripten_is_main_runtime_thread())
++          emscripten_main_thread_process_queued_calls();
++#endif
  #ifdef __LIBRETRO__
 -        if (m_stop_gpu_loop_requested.load())
 +        if (m_stop_gpu_loop_requested.load() && !m_slice_mode)
-+          m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+           m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
 +        // GPU worker: return to the worker's event loop regularly (WebGPU
 +        // promises, proxied calls and the frame hand-off run there).
 +        if (m_slice_mode && Common::Timer::NowUs() >= m_slice_deadline_us)
@@ -8579,12 +8600,12 @@ index 42e3362..a9434ec 100644
 +        // resumed it at the wrong moment, then the frame step paused it), that
 +        // never comes, and the browser's main thread would wait forever.
 +        if (!m_slice_mode && m_system.GetCPU().IsStepping() && m_system.GetCPU().IsCPUThreadIdle())
-           m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
++          m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
 +#endif
  #endif
  
          // Run events from the CPU thread.
-@@ -401,12 +441,51 @@ void FifoManager::RunGpuLoop()
+@@ -401,12 +451,51 @@ void FifoManager::RunGpuLoop()
            g_framebuffer_manager->RefreshPeekCache();
          }
        },

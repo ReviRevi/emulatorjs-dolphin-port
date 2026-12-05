@@ -585,3 +585,16 @@ with the CPU state, CPU idle flag and FIFO distance, and returns (the next
 frame carries on). Waits that can't safely be cut short log once after 2 s with
 a stack trace instead: CPU pause (`WaitForCPUThreadIdle`, now also a timed wait
 in GPU-worker mode) and `RunOnCPUThread` jobs.
+
+### Dual core lockups: the main thread now runs proxied calls while it waits
+
+The watchdog fired in Gauntlet (boot, start over) and Twilight Princess (5x)
+with "cpu state 0 (running), cpu idle 0, fifo distance 0": the CPU thread was
+running but not finishing the frame, with no GPU work pending. Other threads'
+file-system access (DVD reads, memory card) is proxied to the browser's main
+thread, and those calls only run when the main thread processes its queue. It
+didn't while blocked in the GPU loop, so a disc read stalled the frame until
+the main thread returned: forever before the watchdog (the tab lockups), 500 ms
+with it. The GPU loop, CPU-pause waits, CPU-job waits and the GPU-worker frame
+wait now call `emscripten_main_thread_process_queued_calls()`. The watchdogs
+stay as a safety net.
