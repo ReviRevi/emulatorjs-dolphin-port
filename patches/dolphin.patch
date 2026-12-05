@@ -7941,10 +7941,10 @@ index 0000000..6adab83
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPURuntime.js b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
 new file mode 100644
-index 0000000..5ab8ce1
+index 0000000..e086f10
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,918 @@
 +// WebGPU backend runtime for Dolphin (browser side). Evaluated once with `env`:
 +//   env.heap()  -> current HEAPU8      env.gl() -> current WebGL context (RetroArch's)
 +//   env.GL      -> Emscripten GL object tables    env.str(ptr) -> UTF8ToString
@@ -8733,6 +8733,8 @@ index 0000000..5ab8ce1
 +//    the map completes (a frame or two of latency, ~1 MB per frame through the CPU);
 +//  - canvas (DOLPHIN_WEBGPU_PRESENT=1): copy into a WebGPU canvas and texImage2D
 +//    from it. GPU-only, but returned blank in headless SwiftShader testing.
++var bc = null, bctx = null, bfmt = null;
++var IS_MOBILE = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 +var cv = null, cctx = null, cfmt = null, glTex = null, glFbo = null, glW = 0, glH = 0;
 +var rb = [], rbData = null, rbW = 0, rbH = 0, rbFresh = false;
 +function readbackFrame(o) {
@@ -8787,9 +8789,27 @@ index 0000000..5ab8ce1
 +    try { presentToChannel(o); } catch (e) { err('worker present failed', e); }
 +    return;
 +  }
-+  // GPU-only path by default; DOLPHIN_WEBGPU_PRESENT=0 goes back to the readback.
-+  var useCanvas = globalThis.DOLPHIN_WEBGPU_PRESENT === undefined ? !globalThis.__wgpuHeadless : !!+globalThis.DOLPHIN_WEBGPU_PRESENT;
-+  if (useCanvas) {
++  // DOLPHIN_WEBGPU_PRESENT: 1 canvas (desktop default), 2 ImageBitmap (phone
++  // default), 0 readback. A WebGPU canvas that isn't on the page is only
++  // updated when the browser composites it, which phones seem to do rarely:
++  // a picture every few seconds. transferToImageBitmap takes the frame now.
++  var mode = globalThis.DOLPHIN_WEBGPU_PRESENT;
++  mode = mode === undefined ? (globalThis.__wgpuHeadless ? 0 : (IS_MOBILE ? 2 : 1)) : +mode;
++  if (mode === 2 && typeof OffscreenCanvas === 'undefined') mode = 1;
++  var useCanvas = mode === 1, bmp = null;
++  if (mode === 2) {
++    if (!bc) bc = new OffscreenCanvas(o.w, o.h);
++    if (bc.width !== o.w || bc.height !== o.h) { bc.width = o.w; bc.height = o.h; bfmt = null; }
++    if (!bctx) bctx = bc.getContext('webgpu');
++    if (bfmt !== o.f.name) {
++      bfmt = o.f.name;
++      bctx.configure({ device: dev, format: bfmt, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, alphaMode: 'opaque' });
++    }
++    endPass();
++    enc().copyTextureToTexture({ texture: o.t }, { texture: bctx.getCurrentTexture() }, [o.w, o.h, 1]);
++    submit();
++    try { bmp = bc.transferToImageBitmap(); } catch (e) { bmp = null; }
++  } else if (useCanvas) {
 +    if (!cv) {
 +      cv = document.createElement('canvas'); cctx = cv.getContext('webgpu');
 +      if (globalThis.DOLPHIN_WEBGPU_SHOW) { cv.style.cssText = 'position:fixed;left:0;top:0;width:480px;z-index:99999;border:2px solid red'; document.body.appendChild(cv); }
@@ -8811,7 +8831,11 @@ index 0000000..5ab8ce1
 +  var pTex = gl.getParameter(gl.TEXTURE_BINDING_2D), pRead = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
 +      pDraw = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), sci = gl.isEnabled(gl.SCISSOR_TEST);
 +  gl.bindTexture(gl.TEXTURE_2D, glTex);
-+  if (useCanvas) {
++  if (bmp) {
++    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
++    bmp.close();
++    glW = o.w; glH = o.h;
++  } else if (useCanvas) {
 +    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv);
 +    glW = o.w; glH = o.h;
 +  } else if (rbFresh) {

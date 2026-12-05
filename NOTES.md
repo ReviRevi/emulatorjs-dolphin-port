@@ -677,3 +677,11 @@ breaks the render pass per draw).
 Debug: globalThis.WGPU_DEBUG = 1 enables WGPU_TRACE (per-draw log),
 WGPU_SNAP_AT (copy the target after draw N) and WGPU_PIX (one pixel after each
 draw in a range). DOLPHIN_LOG_COPIES = 1 logs the first 40 EFB copies.
+
+## WebGPU present on phones
+DOLPHIN_WEBGPU_PRESENT: 1 = copy into an off-page WebGPU canvas and texImage2D
+it into RetroArch's GL framebuffer (desktop default), 2 = OffscreenCanvas +
+transferToImageBitmap (phone default, by user agent), 0 = GPU->CPU readback.
+Phones showed one picture every few seconds with sound at full speed: an
+off-page WebGPU canvas seems to update only when composited. Mode 2 takes the
+frame explicitly. Untestable headless (SwiftShader returns black for 1 and 2).
