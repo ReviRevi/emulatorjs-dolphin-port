@@ -1079,10 +1079,10 @@ index 3b4c4a0..382db62 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000..8fa8f7f
+index 0000000..0b78dba
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3238 @@
+@@ -0,0 +1,3277 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1190,6 +1190,23 @@ index 0000000..8fa8f7f
 +EM_JS(int, dolphin_wasm_jit_disabled_groups, (), {
 +  var m = globalThis["DOLPHIN_WASM_JIT_DISABLE"];
 +  return typeof m === "number" ? m : 0;
++});
++
++// Tuning aid: globalThis.DOLPHIN_WASM_JIT_DUMP = "803464e4,8032697c" keeps the
++// compiled module of those blocks (hex PPC addresses, as in a profile's
++// ppc_<address> names) in Module.wasmJitDumps as base64.
++EM_JS(void, dolphin_wasm_jit_maybe_dump, (const unsigned char* ptr, int len, unsigned addr), {
++  var list = globalThis["DOLPHIN_WASM_JIT_DUMP"];
++  if (!list) return;
++  if (!Module["__wasmJitDumpSet"])
++    Module["__wasmJitDumpSet"] = new Set(String(list).toLowerCase().split(/[ ,]+/).map(function(x) { return x.replace(/^0x|^ppc_/, ''); }));
++  var a = (addr >>> 0).toString(16);
++  if (!Module["__wasmJitDumpSet"].has(a) && !Module["__wasmJitDumpSet"].has("all")) return;
++  ptr >>>= 0;
++  var b = HEAPU8.slice(ptr, ptr + len), s = '';
++  for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
++  (Module["wasmJitDumps"] || (Module["wasmJitDumps"] = {}))[a] = btoa(s);
++  console.log('[wasm jit] dumped block ' + a + ' (' + len + ' bytes)');
 +});
 +
 +// Statistics for tuning: which instructions fell back to the Interpreter.
@@ -1543,15 +1560,15 @@ index 0000000..8fa8f7f
 +  }
 +  // Re-read every cached FPR from PowerPCState (after an Interpreter call on
 +  // one path, so both paths agree afterwards).
-+  void ReloadF()
++  void ReloadF(u32 r)
 +  {
-+    for (u32 b = 0; b < 64; b++)
++    for (u32 h = 0; h < 2; h++)
 +    {
-+      if (!((floaded >> b) & 1))
++      if (!FCached(r, h))
 +        continue;
 +      c.I32ConstU(m.ppc);
-+      c.F64Load(PSOff(b / 2, b % 2));
-+      c.LocalSet(L_PS0 + b);
++      c.F64Load(PSOff(r, h));
++      c.LocalSet(L_PS0 + 2 * r + h);
 +    }
 +  }
 +  void PushPS(u32 r, u32 half)  // as f64
@@ -2142,6 +2159,24 @@ index 0000000..8fa8f7f
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_fpr_cache = true;
++
++// Whether an instruction can write an FPR (always frD) when the Interpreter
++// runs it.
++static bool FPRWritten(UGeckoInstruction inst)
++{
++  switch (inst.OPCD)
++  {
++  case 4: case 59: case 63:
++  case 48: case 49: case 50: case 51:  // lfs(u) lfd(u)
++  case 56: case 57:                    // psq_l(u)
++    return true;
++  case 31:
++    return inst.SUBOP10 == 535 || inst.SUBOP10 == 567 || inst.SUBOP10 == 599 ||
++           inst.SUBOP10 == 631;  // lfsx lfsux lfdx lfdux
++  default:
++    return false;
++  }
++}
 +
 +static void PrefetchFPRs(Emitter& e, UGeckoInstruction inst)
 +{
@@ -4177,7 +4212,9 @@ index 0000000..8fa8f7f
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.inst)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(op.func)));
 +        c.CallIndirect(TYPE_V_II);
-+        emitter.ReloadF();  // it may have written FPRs (this may be one path only)
++        // It may have written frD (on this path only): refresh that one.
++        if (FPRWritten(op.inst))
++          emitter.ReloadF(op.inst.FD);
 +      };
 +      // Cache the FPRs this instruction may touch, at its top level.
 +      if (s_fpr_cache)
@@ -4279,6 +4316,8 @@ index 0000000..8fa8f7f
 +  std::snprintf(name, sizeof(name), "ppc_%08x", block.effectiveAddress);
 +  const std::vector<u8> module =
 +      BuildModule({{L_I32_COUNT, I32}, {L_I64_COUNT, I64}, {L_F64_COUNT, F64}}, c.bytes, name);
++  dolphin_wasm_jit_maybe_dump(module.data(), static_cast<int>(module.size()),
++                              block.effectiveAddress);
 +  const int fn = dolphin_wasm_jit_install(module.data(), static_cast<int>(module.size()),
 +                                         block.effectiveAddress);
 +  if (fn <= 0)

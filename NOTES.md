@@ -623,3 +623,12 @@ left RetroArch's framebuffer cleared. It now redraws the last picture (kept
 as an uploaded GL texture; the bitmap is closed after upload). User report:
 worker mode was slightly slower than without it in Twilight Princess, which
 fits the profile (CPU-bound, main thread mostly waiting).
+
+FPR cache follow-up: the first version refreshed every cached FPR after each
+Interpreter fallback call (each instruction's slow path), which doubled the
+compiled code (fpbench's largest block 68 KB -> 160 KB) and likely ate the
+gain (user: +1-2% in Twilight Princess). Now only frD is refreshed, and only
+for instructions that can write an FPR; module sizes are back to the uncached
+ones. Tuning aid added: `DOLPHIN_WASM_JIT_DUMP = "803464e4,..."` (or "all")
+keeps those blocks' compiled modules in `Module.wasmJitDumps` (base64) for
+`wasm-dis`.
