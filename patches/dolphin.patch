@@ -848,6 +848,44 @@ index e0880c6..fbafe8b 100644
  #include <arpa/inet.h>
  #include <fcntl.h>
  #include <net/if.h>
+diff --git a/Source/Core/Core/PatchEngine.cpp b/Source/Core/Core/PatchEngine.cpp
+index e162b6e..ed02952 100644
+--- a/Source/Core/Core/PatchEngine.cpp
++++ b/Source/Core/Core/PatchEngine.cpp
+@@ -22,6 +22,10 @@
+ #include "Common/Debug/MemoryPatches.h"
+ #include "Common/IniFile.h"
+ #include "Common/StringUtil.h"
++#ifdef __EMSCRIPTEN__
++#include <cstdio>
++#include "Common/GL/GLUtil.h"
++#endif
+ 
+ #include "Core/AchievementManager.h"
+ #include "Core/ActionReplay.h"
+@@ -182,6 +186,22 @@ void LoadPatches()
+   Common::IniFile localIni = sconfig.LoadLocalGameIni();
+ 
+   LoadPatchSection("OnFrame", &s_on_frame, globalIni, localIni);
++#ifdef __EMSCRIPTEN__
++  // Speed patches Dolphin ships in its game INIs but leaves off, on by default
++  // here (globalThis.DOLPHIN_SPEED_PATCHES = 0 leaves them off), e.g.
++  // Twilight Princess's "Hyrule Field Speed Hack".
++  if (WebGLDebugFlag("DOLPHIN_SPEED_PATCHES", 1) != 0)
++  {
++    for (Patch& patch : s_on_frame)
++    {
++      if (!patch.enabled && patch.name.find("Speed Hack") != std::string::npos)
++      {
++        patch.enabled = true;
++        printf("[dolphin] enabled game patch: %s\n", patch.name.c_str());
++      }
++    }
++  }
++#endif
+ 
+ #ifdef USE_RETRO_ACHIEVEMENTS
+   AchievementManager::GetInstance().FilterApprovedPatches(s_on_frame, sconfig.GetGameID(),
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 index 3ec24a3..d43f1b1 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
@@ -5236,7 +5274,7 @@ index 159e6a6..361c500 100644
    Boot.cpp
    Host.cpp
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667..c1f214e 100644
+index 97ba667..dcf6306 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,12 @@
@@ -5275,7 +5313,7 @@ index 97ba667..c1f214e 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +258,67 @@ void retro_reset(void)
+@@ -242,8 +258,96 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -5300,6 +5338,34 @@ index 97ba667..c1f214e 100644
 +  } catch (e) { console.log("[dolphin] FIFO log save failed", e); }
 +});
 +extern "C" void LibretroGLReacquireState();
++
++// Speed over two per-game accuracy settings (Dolphin's game INIs turn them on,
++// e.g. The Wind Waker): set on the "current run" layer, above the game's.
++//   DOLPHIN_EFB_TO_TEXTURE = 1: keep EFB copies on the GPU only (no copy to
++//     emulated RAM; WW's Picto Box can crash).
++//   DOLPHIN_EFB_ACCESS = 0: no CPU reads of the EFB (WW's sun flare shows
++//     through walls).
++static void ApplySpeedOverrides()
++{
++  static bool done = false;
++  if (done || SConfig::GetInstance().GetGameID().empty())
++    return;
++  done = true;
++  if (WebGLDebugFlag("DOLPHIN_EFB_TO_TEXTURE", 0) != 0)
++  {
++    Config::SetCurrent(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM, true);
++    printf("[dolphin] EFB copies stay on the GPU (DOLPHIN_EFB_TO_TEXTURE)\n");
++  }
++  if (WebGLDebugFlag("DOLPHIN_EFB_ACCESS", 1) == 0)
++  {
++    Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
++    printf("[dolphin] CPU EFB access off (DOLPHIN_EFB_ACCESS)\n");
++  }
++  printf("[dolphin] game %s: EFB copies to RAM %s, CPU EFB access %s\n",
++         SConfig::GetInstance().GetGameID().c_str(),
++         Config::Get(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM) ? "off" : "ON",
++         Config::Get(Config::GFX_HACK_EFB_ACCESS_ENABLE) ? "ON" : "off");
++}
 +static std::atomic<int> s_fifo_record_state{0};  // 0 idle, 1 recording, 2 done
 +
 +static void PollFifoRecording(Core::System& system)
@@ -5332,6 +5398,7 @@ index 97ba667..c1f214e 100644
 +#ifdef __EMSCRIPTEN__
 +  LibretroGLReacquireState();
 +  PollFifoRecording(Core::System::GetInstance());
++  ApplySpeedOverrides();
 +#endif
 +#ifdef __EMSCRIPTEN__
 +  // Never leave recorded WebGL calls pending when control returns to the frontend.
@@ -5343,7 +5410,7 @@ index 97ba667..c1f214e 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,10 +616,49 @@ void retro_run(void)
+@@ -541,10 +645,49 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -5393,7 +5460,7 @@ index 97ba667..c1f214e 100644
    }
    else
    {
-@@ -552,32 +666,65 @@ void retro_run(void)
+@@ -552,32 +695,65 @@ void retro_run(void)
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -5473,7 +5540,7 @@ index 97ba667..c1f214e 100644
    return size;
  }
  
-@@ -586,27 +733,10 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +762,10 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5504,7 +5571,7 @@ index 97ba667..c1f214e 100644
    return true;
  }
  
-@@ -615,27 +745,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +774,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;

@@ -715,3 +715,16 @@ those micro tests is within noise, so real games decide.
 Not done: per-exit "last target" cache (saves ~2 loads per block exit, needs
 cache validation against reused block memory; loops remove the hottest case),
 remaining Interpreter fallbacks (~0.6% of time, mostly mtmsr).
+
+## Per-game speed settings
+- Dolphin's game INIs win over the core's settings (game layer > base layer).
+  The Wind Waker's (GZL.ini) turns on EFBAccessEnable (CPU reads EFB pixels,
+  for the sun flare) and turns OFF EFBToTextureEnable, so every EFB copy is
+  read back and written to emulated RAM, and the texture cache re-decodes and
+  hashes those copies from RAM. Overrides on the current-run layer:
+  DOLPHIN_EFB_TO_TEXTURE=1 (copies stay on the GPU; Picto Box may crash) and
+  DOLPHIN_EFB_ACCESS=0 (sun flare shows through walls). The console logs
+  "[dolphin] game <id>: EFB copies to RAM ..., CPU EFB access ..." at boot.
+- "Speed Hack" OnFrame patches from the shipped INIs (Twilight Princess's
+  Hyrule Field Speed Hack, GC and Wii versions) are enabled by default;
+  DOLPHIN_SPEED_PATCHES=0 leaves them off.
