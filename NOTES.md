@@ -663,3 +663,17 @@ globalThis.DOLPHIN_FIFO_RECORD = <frames> (in the player frame) records that
 many frames of GPU commands into a Dolphin .dff and downloads it (also left at
 globalThis.DOLPHIN_FIFO_URL). Frames end on XFB copies, so homebrew that writes
 the XFB directly never finishes a recording.
+
+## Twilight Princess minimap (WebGPU fixed)
+TP builds the minimap as bit flags (OR logic op) in a 216x216 EFB region, copies
+it as R8, then samples that copy as a C8 texture with a palette. Without
+palette conversion the texture cache can't use the GPU copy and decodes RAM
+that was never written -> black. WebGPU now supports palette conversion: no
+texel buffers in WebGPU, so each palette goes into a row of an r16uint texture
+bound at slot 0 (runtime W.paletteUpload). WebGL still lacks it (still black).
+Exact logic ops via a framebuffer copy exist behind DOLPHIN_WEBGPU_LOGICOP=1
+(off: the OR approximation is exact for TP's single-bit flags and the copy
+breaks the render pass per draw).
+Debug: globalThis.WGPU_DEBUG = 1 enables WGPU_TRACE (per-draw log),
+WGPU_SNAP_AT (copy the target after draw N) and WGPU_PIX (one pixel after each
+draw in a range). DOLPHIN_LOG_COPIES = 1 logs the first 40 EFB copies.

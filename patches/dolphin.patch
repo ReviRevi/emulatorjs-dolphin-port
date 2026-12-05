@@ -6340,10 +6340,10 @@ index 0000000..d0dff41
 +)
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
 new file mode 100644
-index 0000000..fc7187d
+index 0000000..1b2a2c9
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
-@@ -0,0 +1,1334 @@
+@@ -0,0 +1,1371 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -6616,6 +6616,20 @@ index 0000000..fc7187d
 +  }
 +  WgpuFlushCmds();
 +  wgpu_tex_copy_js(src, sl, slev, sx, sy, dst, dl, dlev, dx, dy, w, h);
++}
++
++EM_JS(int, wgpu_palette_upload_js, (const void* ptr, int size), { return Module.__wgpu.paletteUpload(ptr, size); });
++static int wgpu_palette_upload(const void* ptr, int size)
++{
++  int r = 0;
++  if (!OnWgpuThread())
++  {
++    WgpuOffMain("wgpu_palette_upload");
++    WgpuProxySync([&] { WgpuFlushCmds(); r = wgpu_palette_upload_js(ptr, size); });
++    return r;
++  }
++  WgpuFlushCmds();
++  return wgpu_palette_upload_js(ptr, size);
 +}
 +
 +static void wgpu_set_texture(int slot, int id)
@@ -7357,6 +7371,14 @@ index 0000000..fc7187d
 +                                                            std::string_view name)
 +{
 +  std::string full(SHADER_HEADER);
++  // Shaders that read the framebuffer (exact logic ops) get it from a copy the
++  // runtime makes before their draws, bound at sampler slot 12.
++  if (stage == ShaderStage::Pixel && source.find("FRAGMENT_INOUT") != std::string_view::npos)
++  {
++    full.append("#define FRAGMENT_INOUT out\n"
++                "layout(set = 1, binding = 12) uniform sampler2D dolphin_fbcopy;\n"
++                "#define FB_FETCH_VALUE texelFetch(dolphin_fbcopy, ivec2(gl_FragCoord.xy), 0)\n");
++  }
 +  full.append(source);
 +  const EShLanguage lang = stage == ShaderStage::Vertex   ? EShLangVertex :
 +                           stage == ShaderStage::Geometry ? EShLangGeometry :
@@ -7579,6 +7601,20 @@ index 0000000..fc7187d
 +    gsm.dirty = false;
 +  }
 +}
++// Palette conversion: WebGPU has no texel buffers, so palettes go into rows of
++// an r16uint texture bound at slot 0; the offset is in texels (row * 256).
++bool VertexManager::UploadTexelBuffer(const void* data, u32 data_size, TexelBufferFormat format,
++                                      u32* out_offset)
++{
++  if (format != TexelBufferFormat::TEXEL_BUFFER_FORMAT_R16_UINT || data_size > 512)
++    return false;
++  const int off = wgpu_palette_upload(data, static_cast<int>(data_size));
++  if (off < 0)
++    return false;
++  *out_offset = static_cast<u32>(off);
++  return true;
++}
++
 +void VertexManager::UploadUtilityUniforms(const void* uniforms, u32 uniforms_size)
 +{
 +  InvalidateConstants();
@@ -7605,7 +7641,7 @@ index 0000000..fc7187d
 +  b.bSupportsBBox = false;
 +  b.bSupportsGSInstancing = false;
 +  b.bSupportsPostProcessing = true;
-+  b.bSupportsPaletteConversion = false;
++  b.bSupportsPaletteConversion = true;
 +  b.bSupportsClipControl = true;
 +  b.bSupportsSSAA = false;
 +  b.bSupportsFragmentStoresAndAtomics = false;
@@ -7630,6 +7666,7 @@ index 0000000..fc7187d
 +  b.bSupportsPartialMultisampleResolve = false;
 +  b.bSupportsDynamicVertexLoader = false;
 +  b.bSupportsVSLinePointExpand = false;
++  b.bLogicOpViaFramebufferCopy = WebGLDebugFlag("DOLPHIN_WEBGPU_LOGICOP", 0) != 0;
 +  b.bSupportsDepthClamp = false;
 +  b.bSupportsST3CTextures = IsReady() && wgpu_feature(2);
 +  b.bSupportsBPTCTextures = b.bSupportsST3CTextures;
@@ -7680,10 +7717,10 @@ index 0000000..fc7187d
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.h b/Source/Core/VideoBackends/WebGPU/WGPUBackend.h
 new file mode 100644
-index 0000000..96b69d7
+index 0000000..6adab83
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.h
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,218 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7881,6 +7918,9 @@ index 0000000..96b69d7
 +{
 +public:
 +  void UploadUtilityUniforms(const void* uniforms, u32 uniforms_size) override;
++  bool UploadTexelBuffer(const void* data, u32 data_size, TexelBufferFormat format,
++                         u32* out_offset) override;
++  using VertexManagerBase::UploadTexelBuffer;
 +
 +protected:
 +  void CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_indices, u32* out_base_vertex,
@@ -7901,10 +7941,10 @@ index 0000000..96b69d7
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPURuntime.js b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
 new file mode 100644
-index 0000000..c63bcf0
+index 0000000..5ab8ce1
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
-@@ -0,0 +1,836 @@
+@@ -0,0 +1,894 @@
 +// WebGPU backend runtime for Dolphin (browser side). Evaluated once with `env`:
 +//   env.heap()  -> current HEAPU8      env.gl() -> current WebGL context (RetroArch's)
 +//   env.GL      -> Emscripten GL object tables    env.str(ptr) -> UTF8ToString
@@ -8113,6 +8153,23 @@ index 0000000..c63bcf0
 +  }
 +  return o.shadow;
 +}
++// Palettes for palette conversion, one 256-entry row each (no texel buffers in
++// WebGPU). Rows are written with queue.writeTexture, which runs before the
++// pending commands, so rows are never reused before a submit.
++var palTex = null, palRow = 0, PAL_ROWS = 64;
++W.paletteUpload = function(ptr, size) {
++  if (!palTex) {
++    var t = dev.createTexture({ size: [256, PAL_ROWS, 1], format: 'r16uint', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
++    palTex = { t: t, w: 256, h: PAL_ROWS, layers: 1, levels: 1, f: { name: 'r16uint', depth: false, bytes: 2 }, views: {} };
++  }
++  if (palRow >= PAL_ROWS) { submit(); palRow = 0; }
++  var n = Math.min(256, size >> 1);
++  if (!n) return -1;
++  stats.palettes = (stats.palettes || 0) + 1;
++  queue.writeTexture({ texture: palTex.t, origin: [0, palRow, 0] }, H().subarray(ptr, ptr + n * 2), { bytesPerRow: 512 }, [n, 1, 1]);
++  if (slots[0] !== palTex) { slots[0] = palTex; dBG1 = true; }
++  return (palRow++) * 256;
++};
 +W.setTexture = function(slot, id) {
 +  var o = id ? O[id] : null;
 +  if (o && o.f.depth && o.shadowDirty) shadowOf(o);
@@ -8364,6 +8421,7 @@ index 0000000..c63bcf0
 +    return { w: o.w, h: o.h, fmt: src.f.name, b64: btoa(s) };
 +  });
 +};
++W._pix = function() { submit(); var b = W._pixBuf; return b.mapAsync(GPUMapMode.READ).then(function() { var d = new Uint8Array(b.getMappedRange()), o = []; for (var i = 0; i < d.length; i += 256) o.push([d[i], d[i+1], d[i+2], d[i+3]]); b.unmap(); return o; }); };
 +W._list = function() { var r = []; O.forEach(function(o, i) { if (o && o.t && o.f) r.push([i, o.w, o.h, o.layers, o.levels, o.f.name]); }); return r; };
 +W._show = function(id, x) {
 +  var o = O[id]; if (!o) return 'none';
@@ -8448,7 +8506,8 @@ index 0000000..c63bcf0
 +    desc.depthStencil = { format: depthFmt.name, depthWriteEnabled: !!(test && (depth >> 1) & 1), depthCompare: test ? CMP[(depth >> 2) & 7] : 'always' };
 +  }
 +  stats.pipelines++;
-+  var rec = { pl: null, bgl1: bgl1, ents: list, usage: usage, bg: new Map(), epoch: 0 };
++  var rec = { pl: null, bgl1: bgl1, ents: list, usage: usage, bg: new Map(), epoch: 0,
++    fbfetch: list.some(function(e) { return e.binding === 24; }) };
 +  // Game (GX) pipelines are built in the background; draws that need one are
 +  // skipped until it's ready, instead of stalling the frame (Dolphin's "skip
 +  // drawing" async shader mode). Utility pipelines (EFB copies, blits) must
@@ -8475,6 +8534,7 @@ index 0000000..c63bcf0
 +    if (e.sampler) {
 +      r = samplers[slot] || (samplers[slot] = dev.createSampler({}));
 +    } else {
++      if (slot === 12 && fbCopy) { r = fbCopy.view; if (res[i] !== r) { res[i] = r; same = false; } continue; }
 +      var o = slots[slot] || dummy, fb = O[curFb];
 +      // a texture can't be sampled while it's an attachment of this pass
 +      if (fb && (o === fb.color || o === fb.depth || fb.adds.indexOf(o) >= 0)) o = dummy;
@@ -8534,10 +8594,32 @@ index 0000000..c63bcf0
 +};
 +
 +// ---------------- drawing ----------------
++// Exact logic ops: the shader reads the framebuffer from a copy of the
++// color target, refreshed (over the scissor rectangle) before each such draw.
++var fbCopy = null;
++function copyForFetch(fb) {
++  var c = fb && fb.color;
++  if (!c) return;
++  if (!fbCopy || fbCopy.w !== c.w || fbCopy.h !== c.h || fbCopy.fmt !== c.f.name) {
++    if (fbCopy) trash.push(fbCopy.t);
++    var t = dev.createTexture({ size: [c.w, c.h, 1], format: c.f.name, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
++    fbCopy = { t: t, view: t.createView(), w: c.w, h: c.h, fmt: c.f.name };
++  }
++  var x = Math.max(0, Math.min(c.w, sc[0])), y = Math.max(0, Math.min(c.h, sc[1]));
++  var w = Math.max(0, Math.min(c.w, sc[0] + sc[2]) - x), h = Math.max(0, Math.min(c.h, sc[1] + sc[3]) - y);
++  if (!w || !h) return;
++  if (pendingClear) beginPass();  // the copy must see the clear
++  endPass();
++  c.ep = encEpoch;
++  enc().copyTextureToTexture({ texture: c.t, origin: [x, y, 0] }, { texture: fbCopy.t, origin: [x, y, 0] }, [w, h, 1]);
++  stats.fbCopies = (stats.fbCopies || 0) + 1;
++}
 +function applyState() {
-+  if (!beginPass()) return false;
++  var p0 = O[curPipe];
++  if (p0 && p0.pl && p0.fbfetch) copyForFetch(O[curFb]);
++  if (!beginPass()) { stats.skipNoFb = (stats.skipNoFb || 0) + 1; return false; }
 +  var p = O[curPipe];
-+  if (!p || !p.pl) return false;
++  if (!p || !p.pl) { if (!p) stats.skipNoPipe = (stats.skipNoPipe || 0) + 1; else stats.skipPending = (stats.skipPending || 0) + 1; return false; }
 +  var fb = O[curFb];
 +  if (dPipe) { pass.setPipeline(p.pl); dPipe = false; dBG1 = true; }
 +  if (dVP) {
@@ -8562,8 +8644,24 @@ index 0000000..c63bcf0
 +  if (dBG1) { var bg = bindGroup1(p); if (bg) pass.setBindGroup(1, bg); dBG1 = false; }
 +  return true;
 +}
-+W.draw = function(base, count) { if (applyState()) { pass.draw(count, 1, base, 0); stats.draws++; } else stats.skipped = (stats.skipped || 0) + 1; };
-+W.drawIndexed = function(bi, count, bv) { if (applyState()) { pass.drawIndexed(count, 1, bi, bv, 0); stats.draws++; } else stats.skipped = (stats.skipped || 0) + 1; };
++// Debug tracing (globalThis.WGPU_DEBUG = 1 before start): WGPU_TRACE, WGPU_SNAP_AT, WGPU_PIX.
++var dbgOn = !!globalThis.WGPU_DEBUG;
++function traceDraw(n) {
++  if (!(globalThis.WGPU_TRACE > 0)) return;
++  globalThis.WGPU_TRACE--;
++  var fb = O[curFb], ids = [];
++  for (var i = 0; i < 8; i++) ids.push(slots[i] ? O.indexOf(slots[i]) : 0);
++  if (W.trace && W.trace.length + 1 === globalThis.WGPU_SNAP_AT) W._snapNext = true;
++  (W.trace || (W.trace = [])).push([fb && fb.color ? O.indexOf(fb.color) : -1, curPipe, ids.join(','), sc.join(','), n, O[curPipe] && O[curPipe].pl ? 1 : 0]);
++}
++function snapAfter() {
++  var R = globalThis.WGPU_PIX;  // [first, last, x, y]: pixel after each draw in range
++  if (R && W.trace) { var k = W.trace.length; if (k >= R[0] && k <= R[1]) { var fb0 = O[curFb], c0 = fb0 && fb0.color;
++    if (!W._pixBuf) W._pixBuf = dev.createBuffer({ size: 256 * (R[1] - R[0] + 1), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
++    if (c0 && c0.w > R[2] && c0.h > R[3]) { endPass(); enc().copyTextureToBuffer({ texture: c0.t, origin: [R[2], R[3], 0] }, { buffer: W._pixBuf, offset: 256 * (k - R[0]), bytesPerRow: 256 }, [1, 1, 1]); } } }
++  if (!W._snapNext) return; W._snapNext = false; var fb = O[curFb], c = fb && fb.color; if (!c) return; var t = dev.createTexture({ size: [c.w, c.h, 1], format: c.f.name, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC }); endPass(); enc().copyTextureToTexture({ texture: c.t }, { texture: t }, [c.w, c.h, 1]); W.snapId = put({ t: t, w: c.w, h: c.h, layers: 1, levels: 1, f: c.f, views: {} }); }
++W.draw = function(base, count) { if (dbgOn) traceDraw(count); if (applyState()) { pass.draw(count, 1, base, 0); stats.draws++; if (dbgOn) snapAfter(); } else stats.skipped = (stats.skipped || 0) + 1; };
++W.drawIndexed = function(bi, count, bv) { if (dbgOn) traceDraw(count); if (applyState()) { pass.drawIndexed(count, 1, bi, bv, 0); stats.draws++; if (dbgOn) snapAfter(); } else stats.skipped = (stats.skipped || 0) + 1; };
 +
 +// ---------------- batched commands ----------------
 +// Run a queue of state changes and draws written by the C++ side (see
@@ -8773,6 +8871,41 @@ index 134a14f..1c8597a 100644
    // (1): Disable unused color channels
    if (pixel_format == PixelFormat::RGB8_Z24 || pixel_format == PixelFormat::RGB565_Z16 ||
        pixel_format == PixelFormat::Z24)
+diff --git a/Source/Core/VideoCommon/BPStructs.cpp b/Source/Core/VideoCommon/BPStructs.cpp
+index 180bc86..04faa05 100644
+--- a/Source/Core/VideoCommon/BPStructs.cpp
++++ b/Source/Core/VideoCommon/BPStructs.cpp
+@@ -2,6 +2,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "VideoCommon/BPStructs.h"
++#ifdef __EMSCRIPTEN__
++#include "Common/GL/GLUtil.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -306,6 +309,20 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+         // bpmem.zcontrol.pixel_format to PixelFormat::Z24 is when the game wants to copy from
+         // ZBuffer (Zbuffer uses 24-bit Format)
+         bool is_depth_copy = bpmem.zcontrol.pixel_format == PixelFormat::Z24;
++#ifdef __EMSCRIPTEN__
++        {
++          static int n = 0;
++          if (n < 40 && WebGLDebugFlag("DOLPHIN_LOG_COPIES", 0))
++          {
++            n++;
++            printf("[copy] src %d,%d %ux%u fmt %u depth %d intensity %d half %d dst %08x pixfmt %u\n",
++                   srcRect.left, srcRect.top, copy_width, copy_height,
++                   static_cast<u32>(PE_copy.tp_realFormat()), is_depth_copy,
++                   (int)(PE_copy.intensity_fmt && PE_copy.auto_conv), (int)PE_copy.half_scale,
++                   destAddr, static_cast<u32>(bpmem.zcontrol.pixel_format.Value()));
++          }
++        }
++#endif
+         g_texture_cache->CopyRenderTargetToTexture(
+             destAddr, PE_copy.tp_realFormat(), copy_width, copy_height, destStride, is_depth_copy,
+             srcRect, PE_copy.intensity_fmt && PE_copy.auto_conv, PE_copy.half_scale, 1.0f,
 diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
 index 69a0968..89a0ea5 100644
 --- a/Source/Core/VideoCommon/CMakeLists.txt
@@ -8969,6 +9102,51 @@ index cff4e79..32fb49c 100644
  #endif
  
    Common::Flag m_emu_running_state;
+diff --git a/Source/Core/VideoCommon/PipelineUtils.cpp b/Source/Core/VideoCommon/PipelineUtils.cpp
+index 7562c99..12bf726 100644
+--- a/Source/Core/VideoCommon/PipelineUtils.cpp
++++ b/Source/Core/VideoCommon/PipelineUtils.cpp
+@@ -34,6 +34,21 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
+     ps->ztest = EmulatedZ::Early;
+   }
+ 
++  // Exact logic ops from a copy of the framebuffer (WebGPU): the blend
++  // approximation breaks games that OR bit flags together, such as Twilight
++  // Princess building its minimap.
++  if (blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
++      !g_backend_info.bSupportsFramebufferFetch && g_backend_info.bLogicOpViaFramebufferCopy &&
++      !blend.LogicOpApproximationIsExact())
++  {
++    ps->logic_op_enable = true;
++    ps->logic_op_mode = static_cast<u32>(blend.logic_mode.Value());
++    ps->no_dual_src = true;
++    blend.logic_op_enable = false;
++    blend.blend_enable = false;
++    blend.use_dual_src = false;
++  }
++
+   // If framebuffer fetch is available, we can emulate logic ops in the fragment shader
+   // and don't need the below blend approximation
+   if (blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
+@@ -42,6 +57,18 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
+     if (!blend.LogicOpApproximationIsExact())
+       WARN_LOG_FMT(VIDEO,
+                    "Approximating logic op with blending, this will produce incorrect rendering.");
++#ifdef __EMSCRIPTEN__
++    {
++      static u32 seen = 0;
++      const u32 m = static_cast<u32>(blend.logic_mode.Value());
++      if (!(seen & (1u << m)))
++      {
++        seen |= 1u << m;
++        printf("[dolphin] logic op mode %u (color_update %d alpha_update %d)\n", m,
++               (int)blend.color_update, (int)blend.alpha_update);
++      }
++    }
++#endif
+     if (blend.LogicOpApproximationWantsShaderHelp())
+     {
+       ps->emulate_logic_op_with_blend = true;
 diff --git a/Source/Core/VideoCommon/Spirv.cpp b/Source/Core/VideoCommon/Spirv.cpp
 index 9fcef18..4b7b889 100644
 --- a/Source/Core/VideoCommon/Spirv.cpp
@@ -9053,6 +9231,38 @@ index ed07589..6bcce6c 100644
    // Emulation methods:
    //
    // - EFB to RAM:
+diff --git a/Source/Core/VideoCommon/TextureConversionShader.cpp b/Source/Core/VideoCommon/TextureConversionShader.cpp
+index f18f63e..ff342a0 100644
+--- a/Source/Core/VideoCommon/TextureConversionShader.cpp
++++ b/Source/Core/VideoCommon/TextureConversionShader.cpp
+@@ -1180,7 +1180,15 @@ float4 DecodePixel(int val)
+ 
+   ss << "\n";
+ 
+-  if (api_type == APIType::Metal)
++#ifdef __EMSCRIPTEN__
++  // WebGPU (reports Metal conventions): palette rows in an r16uint texture.
++  const bool web = api_type == APIType::Metal;
++#else
++  const bool web = false;
++#endif
++  if (web)
++    ss << "SAMPLER_BINDING(0) uniform usampler2D samp0;\n";
++  else if (api_type == APIType::Metal)
+     ss << "SSBO_BINDING(0) readonly buffer Palette { uint16_t palette[]; };\n";
+   else
+     ss << "TEXEL_BUFFER_BINDING(0) uniform usamplerBuffer samp0;\n";
+@@ -1205,7 +1213,9 @@ float4 DecodePixel(int val)
+   ss << "void main() {\n";
+   ss << "  float3 coords = v_tex0;\n";
+   ss << "  int src = int(round(texture(samp1, coords).r * multiplier));\n";
+-  if (api_type == APIType::Metal)
++  if (web)
++    ss << "  src = int(texelFetch(samp0, int2(src & 255, texel_buffer_offset >> 8), 0).r);\n";
++  else if (api_type == APIType::Metal)
+     ss << "  src = int(palette[uint(src)]);\n";
+   else
+     ss << "  src = int(texelFetch(samp0, src + texel_buffer_offset).r);\n";
 diff --git a/Source/Core/VideoCommon/UberShaderVertex.cpp b/Source/Core/VideoCommon/UberShaderVertex.cpp
 index 6f79564..b7aa04f 100644
 --- a/Source/Core/VideoCommon/UberShaderVertex.cpp
@@ -9896,3 +10106,17 @@ index 82cb935..6865090 100644
  #endif
      backends.push_back(std::make_unique<Null::VideoBackend>());
  
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index e160154..c636be4 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -156,6 +156,9 @@ struct BackendInfo
+   bool bSupportsDepthClamp = false;  // Needed by VertexShaderGen, so must stay in VideoCommon
+   bool bSupportsReversedDepthRange = false;
+   bool bSupportsLogicOp = false;
++  // No logic ops or framebuffer fetch, but the backend gives pixel shaders a
++  // copy of the color target (FB_FETCH_VALUE) for draws that need it.
++  bool bLogicOpViaFramebufferCopy = false;
+   bool bSupportsMultithreading = false;
+   bool bSupportsGPUTextureDecoding = false;
+   bool bSupportsST3CTextures = false;
