@@ -632,3 +632,14 @@ for instructions that can write an FPR; module sizes are back to the uncached
 ones. Tuning aid added: `DOLPHIN_WASM_JIT_DUMP = "803464e4,..."` (or "all")
 keeps those blocks' compiled modules in `Module.wasmJitDumps` (base64) for
 `wasm-dis`.
+
+### Twilight Princess block dumps (8 hottest blocks from the trace)
+
+21-45 KB of wasm each, paired-single math heavy (40-55 fmul, 30-40 fadd per
+block, a NaN check and single rounding each). 50-200 Interpreter calls per
+block, all on cold slow paths. One thing stood out: every one of them starts
+with a CheckFPU callback (call_indirect + flush of all cached registers +
+invalidating them all) right after its first instruction. CheckFPU is now
+inline: test MSR.FP, and only when it's clear flush and call the callback
+(which raises the exception and ends the block). Off with
+`DOLPHIN_WASM_JIT_INLINE_CHECKFPU=0`. fpbench/brtest checksums unchanged.

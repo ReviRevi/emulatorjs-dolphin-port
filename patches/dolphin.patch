@@ -1079,10 +1079,10 @@ index 3b4c4a0..382db62 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000..0b78dba
+index 0000000..5f299ac
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3277 @@
+@@ -0,0 +1,3308 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2159,6 +2159,12 @@ index 0000000..0b78dba
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_fpr_cache = true;
++// DOLPHIN_WASM_JIT_INLINE_CHECKFPU=0: keep the FPU check as a callback.
++EM_JS(int, dolphin_wasm_jit_inline_checkfpu, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_INLINE_CHECKFPU;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_inline_checkfpu = true;
 +
 +// Whether an instruction can write an FPR (always frD) when the Interpreter
 +// runs it.
@@ -3870,6 +3876,7 @@ index 0000000..0b78dba
 +  const int mode = dolphin_wasm_jit_mode();
 +  s_disabled_groups = static_cast<u32>(dolphin_wasm_jit_disabled_groups());
 +  s_fpr_cache = dolphin_wasm_jit_fprcache() != 0;
++  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -4293,6 +4300,30 @@ index 0000000..0b78dba
 +      size = sizeof(HLEFunctionOperands);
 +    else if (cb == AnyCallbackCast(WriteBrokenBlockNPC))
 +      size = sizeof(WriteBrokenBlockNPCOperands);
++    else if (cb == AnyCallbackCast(CheckFPU) && s_inline_checkfpu)
++    {
++      // Inline: only when MSR.FP is clear does the callback run (it raises
++      // the FPU-unavailable exception and ends the block). The common path
++      // keeps every cached register, instead of flushing and dropping them
++      // all around a call at the start of each block that uses the FPU.
++      c.I32ConstU(ppc);
++      c.I32Load(machine.msr);
++      c.I32ConstU(1u << 13);  // MSR.FP
++      c.I32And();
++      c.I32Eqz();
++      c.If();
++      emitter.Flush(true);
++      c.I32ConstU(ppc);
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(payload)));
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(cb)));
++      c.CallIndirect(TYPE_I_II);
++      c.Drop();
++      c.I32Const(0);
++      c.Return();
++      c.End();
++      p = payload + sizeof(CheckHaltOperands);
++      continue;
++    }
 +    else if (cb == AnyCallbackCast(CheckFPU) || cb == AnyCallbackCast(CheckBreakpoint))
 +      size = sizeof(CheckHaltOperands);
 +    else if (cb == AnyCallbackCast(CheckIdle))
