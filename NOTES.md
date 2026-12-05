@@ -643,3 +643,23 @@ invalidating them all) right after its first instruction. CheckFPU is now
 inline: test MSR.FP, and only when it's clear flush and call the callback
 (which raises the exception and ends the block). Off with
 `DOLPHIN_WASM_JIT_INLINE_CHECKFPU=0`. fpbench/brtest checksums unchanged.
+
+## Picture clipped to a corner on large screens / phones (fixed)
+Dolphin's OpenGL backend keeps GL_SCISSOR_TEST on permanently. RetroArch draws
+the core's framebuffer onto the canvas without touching the scissor, so the
+game-sized scissor (640x528 at 1x) clipped the full-canvas quad to its
+lower-left corner whenever the canvas was bigger than that: the picture looked
+magnified with only the lower-left visible. Phones lay the page out ~980 px
+wide, so they always hit it. GLContextLR::Swap now disables the scissor before
+handing the frame over, and retro_run re-enables it before Dolphin draws again.
+
+## WebGPU on by default
+DOLPHIN_WEBGPU defaults to 1 when navigator.gpu exists; the core still falls
+back to WebGL if no adapter/device is ready when the video backend is chosen.
+DOLPHIN_WEBGPU = 0 forces WebGL.
+
+## FIFO log recording
+globalThis.DOLPHIN_FIFO_RECORD = <frames> (in the player frame) records that
+many frames of GPU commands into a Dolphin .dff and downloads it (also left at
+globalThis.DOLPHIN_FIFO_URL). Frames end on XFB copies, so homebrew that writes
+the XFB directly never finishes a recording.

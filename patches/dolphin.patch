@@ -79,10 +79,10 @@ index 66a074a..b37cdcc 100644
 +  target_compile_options(common PRIVATE "SHELL:-include arm_neon.h")
 +endif()
 diff --git a/Source/Core/Common/GL/GLUtil.cpp b/Source/Core/Common/GL/GLUtil.cpp
-index f447d55..05e328e 100644
+index f447d55..e842f10 100644
 --- a/Source/Core/Common/GL/GLUtil.cpp
 +++ b/Source/Core/Common/GL/GLUtil.cpp
-@@ -115,3 +115,305 @@ void EnablePrimitiveRestart(const GLContext* context)
+@@ -115,3 +115,310 @@ void EnablePrimitiveRestart(const GLContext* context)
    }
  }
  }  // namespace GLUtil
@@ -91,7 +91,12 @@ index f447d55..05e328e 100644
 +#include <emscripten.h>
 +
 +EM_JS(int, dolphin_debug_flag, (const char* name, int def), {
-+  var v = globalThis[UTF8ToString(name)];
++  var n = UTF8ToString(name);
++  var v = globalThis[n];
++  // WebGPU is the default wherever the browser has it; DOLPHIN_WEBGPU = 0
++  // forces WebGL.
++  if (v === undefined && n === "DOLPHIN_WEBGPU")
++    return (typeof navigator !== "undefined" && navigator.gpu) ? 1 : def;
 +  return v === undefined ? def : (v | 0);
 +});
 +int WebGLDebugFlag(const char* name, int def)
@@ -4976,12 +4981,14 @@ index 159e6a6..361c500 100644
    Boot.cpp
    Host.cpp
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667..21d067e 100644
+index 97ba667..c1f214e 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
-@@ -1,4 +1,11 @@
+@@ -1,4 +1,12 @@
+-
++#include <atomic>
 +#include <functional>
- 
++
 +#include "Common/GL/GLUtil.h"
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
@@ -4991,7 +4998,16 @@ index 97ba667..21d067e 100644
  #include <cmath>
  #include <cstdint>
  #include <libretro.h>
-@@ -149,6 +156,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
+@@ -25,6 +33,8 @@
+ #include "Core/Config/SYSCONFSettings.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/Core.h"
++#include "Core/FifoPlayer/FifoDataFile.h"
++#include "Core/FifoPlayer/FifoRecorder.h"
+ #include "Core/GeckoCode.h"
+ #include "Core/GeckoCodeConfig.h"
+ #include "Core/HW/CPU.h"
+@@ -149,6 +159,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
  
  void retro_init(void)
  {
@@ -5004,10 +5020,64 @@ index 97ba667..21d067e 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -244,6 +257,13 @@ void retro_reset(void)
+@@ -242,8 +258,67 @@ void retro_reset(void)
+   Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
+ }
  
++#ifdef __EMSCRIPTEN__
++// GPU command recording for debugging rendering problems:
++// globalThis.DOLPHIN_FIFO_RECORD = <frames> records that many frames into a
++// Dolphin FIFO log (.dff) and downloads it.
++EM_JS(int, dolphin_take_fifo_request, (), {
++  var n = globalThis.DOLPHIN_FIFO_RECORD | 0;
++  if (n > 0) globalThis.DOLPHIN_FIFO_RECORD = 0;
++  return n;
++});
++EM_JS(void, dolphin_download_fifo, (const char* path), {
++  try {
++    var data = FS.readFile(UTF8ToString(path));
++    var url = URL.createObjectURL(new Blob([data], {type: "application/octet-stream"}));
++    globalThis.DOLPHIN_FIFO_URL = url;
++    var a = document.createElement("a");
++    a.href = url; a.download = "dolphin-" + Date.now() + ".dff";
++    document.body.appendChild(a); a.click(); a.remove();
++    console.log("[dolphin] FIFO log saved (" + data.length + " bytes)");
++  } catch (e) { console.log("[dolphin] FIFO log save failed", e); }
++});
++extern "C" void LibretroGLReacquireState();
++static std::atomic<int> s_fifo_record_state{0};  // 0 idle, 1 recording, 2 done
++
++static void PollFifoRecording(Core::System& system)
++{
++  auto& rec = system.GetFifoRecorder();
++  if (s_fifo_record_state.load() == 2)
++  {
++    s_fifo_record_state = 0;
++    const char* path = "/tmp/dolphin-fifo.dff";
++    if (rec.GetRecordedFile() && rec.GetRecordedFile()->Save(path))
++      dolphin_download_fifo(path);
++    else
++      printf("[dolphin] FIFO log: nothing recorded\n");
++    rec.StopRecording();
++    return;
++  }
++  if (s_fifo_record_state.load() != 0)
++    return;
++  const int frames = dolphin_take_fifo_request();
++  if (frames <= 0)
++    return;
++  printf("[dolphin] recording %d frames of GPU commands\n", frames);
++  s_fifo_record_state = 1;
++  rec.StartRecording(frames, [] { s_fifo_record_state = 2; });
++}
++#endif
++
  void retro_run(void)
  {
++#ifdef __EMSCRIPTEN__
++  LibretroGLReacquireState();
++  PollFifoRecording(Core::System::GetInstance());
++#endif
 +#ifdef __EMSCRIPTEN__
 +  // Never leave recorded WebGL calls pending when control returns to the frontend.
 +  struct BatchFlushAtExit
@@ -5018,7 +5088,7 @@ index 97ba667..21d067e 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,10 +561,49 @@ void retro_run(void)
+@@ -541,10 +616,49 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -5052,10 +5122,10 @@ index 97ba667..21d067e 100644
 +#ifdef __EMSCRIPTEN__
 +    // Watchdog: never hold the browser's thread more than half a second.
 +    system.GetFifo().SetGpuLoopDeadline(500);
-+    system.GetFifo().RunGpuLoop();
+     system.GetFifo().RunGpuLoop();
 +    system.GetFifo().SetGpuLoopDeadline(0);
 +#else
-     system.GetFifo().RunGpuLoop();
++    system.GetFifo().RunGpuLoop();
 +#endif
 +#ifdef __EMSCRIPTEN__
 +    // The CPU thread signals the end of the frame (StopGpuLoop) just before it
@@ -5068,7 +5138,7 @@ index 97ba667..21d067e 100644
    }
    else
    {
-@@ -552,32 +611,62 @@ void retro_run(void)
+@@ -552,32 +666,65 @@ void retro_run(void)
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -5091,6 +5161,9 @@ index 97ba667..21d067e 100644
 +// read and rebuilt from a thread that has no WebGPU device.
 +static void RunStateOp(Core::System& system, const std::function<void()>& op)
 +{
++#ifdef __EMSCRIPTEN__
++  LibretroGLReacquireState();  // the GPU may draw while we wait
++#endif
 +  if (system.IsDualCoreMode())
 +  {
 +    AsyncRequests* ar = AsyncRequests::GetInstance();
@@ -5145,7 +5218,7 @@ index 97ba667..21d067e 100644
    return size;
  }
  
-@@ -586,27 +675,10 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +733,10 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5176,7 +5249,7 @@ index 97ba667..21d067e 100644
    return true;
  }
  
-@@ -615,27 +687,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +745,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5208,7 +5281,7 @@ index 97ba667..21d067e 100644
  }
  
 diff --git a/Source/Core/DolphinLibretro/Video.cpp b/Source/Core/DolphinLibretro/Video.cpp
-index a2366e7..7668b26 100644
+index a2366e7..1078f46 100644
 --- a/Source/Core/DolphinLibretro/Video.cpp
 +++ b/Source/Core/DolphinLibretro/Video.cpp
 @@ -3,6 +3,11 @@
@@ -5223,16 +5296,17 @@ index a2366e7..7668b26 100644
  
  #include <cassert>
  #include <memory>
-@@ -207,6 +212,16 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int
+@@ -207,6 +212,17 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int
        }
        INFO_LOG_FMT(VIDEO, "Video - SetHWRender - using {}", api_name);
        Config::SetBase(Config::MAIN_GFX_BACKEND, "OGL");
 +#ifdef __EMSCRIPTEN__
 +      // Experimental: render with WebGPU and hand the picture to RetroArch's GL
 +      // framebuffer at present (globalThis.DOLPHIN_WEBGPU = 1).
-+      if (WebGLDebugFlag("DOLPHIN_WEBGPU", 0) != 0)
++      // Only when its device is ready (it's created asynchronously from
++      // startup): if the browser has no usable adapter, stay on WebGL.
++      if (WebGLDebugFlag("DOLPHIN_WEBGPU", 0) != 0 && (WGPU::Kick(), WGPU::IsReady()))
 +      {
-+        WGPU::Kick();
 +        Config::SetBase(Config::MAIN_GFX_BACKEND, "WebGPU");
 +        VideoBackendBase::ActivateBackend("WebGPU");
 +      }
@@ -5240,7 +5314,7 @@ index a2366e7..7668b26 100644
        success = true;
      }
      else
-@@ -556,6 +571,22 @@ bool Video_InitializeBackend()
+@@ -556,6 +572,22 @@ bool Video_InitializeBackend()
      return false;
    }
  
@@ -5264,7 +5338,7 @@ index a2366e7..7668b26 100644
    return g_video_backend->Initialize(wsi);
  }
 diff --git a/Source/Core/DolphinLibretro/VideoContexts/GLContextLR.cpp b/Source/Core/DolphinLibretro/VideoContexts/GLContextLR.cpp
-index a3f108e..580c156 100644
+index a3f108e..429a345 100644
 --- a/Source/Core/DolphinLibretro/VideoContexts/GLContextLR.cpp
 +++ b/Source/Core/DolphinLibretro/VideoContexts/GLContextLR.cpp
 @@ -1,3 +1,4 @@
@@ -5297,13 +5371,32 @@ index a3f108e..580c156 100644
    return (void*)Libretro::Video::hw_render.get_proc_address(name.c_str());
  }
  
-@@ -347,6 +359,9 @@ bool GLContextLR::Initialize(const WindowSystemInfo& wsi, bool stereo, bool core
+@@ -345,8 +357,28 @@ bool GLContextLR::Initialize(const WindowSystemInfo& wsi, bool stereo, bool core
+   return true;
+ }
  
++static bool s_scissor_released = false;
++
++// Called at the start of each frame, on the frontend's GL thread.
++extern "C" void LibretroGLReacquireState()
++{
++  if (!s_scissor_released)
++    return;
++  s_scissor_released = false;
++  glEnable(GL_SCISSOR_TEST);
++}
++
  void GLContextLR::Swap()
  {
 +#ifdef __EMSCRIPTEN__
 +  WebGLBatchFlush();  // recorded WebGL calls must run before the frontend draws the frame
 +#endif
++  // Dolphin keeps the scissor test on all the time (OGLGfx); the frontend
++  // draws the frame onto the screen without setting it, so a scissor left at
++  // the game's size clipped the picture to its lower-left corner whenever
++  // the screen was larger than the game's frame (phones, big windows).
++  glDisable(GL_SCISSOR_TEST);
++  s_scissor_released = true;
    Libretro::Video::video_cb(VideoCommon::g_is_duplicate_frame ? nullptr : RETRO_HW_FRAME_BUFFER_VALID,
          m_backbuffer_width, m_backbuffer_height, 0);
  }
