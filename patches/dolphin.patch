@@ -849,10 +849,21 @@ index e0880c6..fbafe8b 100644
  #include <fcntl.h>
  #include <net/if.h>
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-index 3ec24a3..ca3f8cd 100644
+index 3ec24a3..d43f1b1 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-@@ -39,6 +39,17 @@ void CachedInterpreter::Init()
+@@ -2,6 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++#ifdef __EMSCRIPTEN__
++#include "Common/GL/GLUtil.h"
++#endif
++#include <algorithm>
+ 
+ #include <span>
+ #include <sstream>
+@@ -39,6 +43,19 @@ void CachedInterpreter::Init()
    ResetFreeMemoryRanges();
  
    jo.enableBlocklink = false;
@@ -865,12 +876,14 @@ index 3ec24a3..ca3f8cd 100644
 +    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
 +    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
 +    analyzer.SetBranchFollowingEnabled(true);
++    // DOLPHIN_WASM_JIT_FOLLOW: branches one block may follow (Dolphin's default 2).
++    analyzer.SetBranchFollowLimit(static_cast<u32>(std::max(0, WebGLDebugFlag("DOLPHIN_WASM_JIT_FOLLOW", 2))));
 +  }
 +#endif
  
    m_block_cache.Init();
  
-@@ -61,6 +72,30 @@ void CachedInterpreter::ExecuteOneBlock()
+@@ -61,6 +78,30 @@ void CachedInterpreter::ExecuteOneBlock()
      return;
    }
  
@@ -901,7 +914,7 @@ index 3ec24a3..ca3f8cd 100644
    auto& ppc_state = m_ppc_state;
    while (true)
    {
-@@ -132,6 +167,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+@@ -132,6 +173,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
    return 0;
  }
  
@@ -920,7 +933,7 @@ index 3ec24a3..ca3f8cd 100644
  template <bool write_pc>
  s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
                                   const InterpretOperands& operands)
-@@ -354,6 +401,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -354,6 +407,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
    auto& cpu = m_system.GetCPU();
    auto& breakpoints = power_pc.GetBreakPoints();
  
@@ -931,7 +944,7 @@ index 3ec24a3..ca3f8cd 100644
    if (IsProfilingEnabled())
      Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
  
-@@ -409,7 +460,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -409,7 +466,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
        if (op.branchIsIdleLoop)
          Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
        if (op.canEndBlock)
@@ -1084,10 +1097,10 @@ index 3b4c4a0..382db62 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000..5f299ac
+index 0000000..221d33f
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3308 @@
+@@ -0,0 +1,3507 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1121,6 +1134,7 @@ index 0000000..5f299ac
 +#include <cstddef>
 +#include <functional>
 +#include <ostream>
++#include <map>
 +#include <vector>
 +
 +#include <emscripten.h>
@@ -1365,9 +1379,10 @@ index 0000000..5f299ac
 +    }
 +    if (!keep_dirty)
 +      dirty = 0;
++    FlushF(keep_dirty);
 +  }
 +  // After something that may have written registers in PowerPCState.
-+  void Invalidate() { loaded = dirty = 0; floaded = 0; }
++  void Invalidate() { loaded = dirty = 0; floaded = 0; fdirty = 0; }
 +  // Reload r from PowerPCState into its local (it stays marked loaded).
 +  void Reload(u32 r)
 +  {
@@ -1550,7 +1565,24 @@ index 0000000..5f299ac
 +  // refreshes (ReloadF) the cache.
 +  u32 PSOff(u32 r, u32 half) const { return m.ps + 16 * r + 8 * half; }
 +  u64 floaded = 0;
++  // Deferred FPR stores (fdefer): a store to a cached half only updates its
++  // local and marks it dirty; Flush writes dirty halves back, like GPRs.
++  u64 fdirty = 0;
++  bool fdefer = false;
 +  bool FCached(u32 r, u32 half) const { return (floaded >> (2 * r + half)) & 1; }
++  void FlushF(bool keep_dirty = false)
++  {
++    for (u32 b = 0; b < 64; b++)
++    {
++      if (!((fdirty >> b) & 1))
++        continue;
++      c.I32ConstU(m.ppc);
++      c.LocalGet(L_PS0 + b);
++      c.F64Store(PSOff(b >> 1, b & 1));
++    }
++    if (!keep_dirty)
++      fdirty = 0;
++  }
 +  void UseF(u32 r)
 +  {
 +    for (u32 h = 0; h < 2; h++)
@@ -1599,6 +1631,13 @@ index 0000000..5f299ac
 +  }
 +  void StorePSFromLocal(u32 r, u32 half, u32 local_f64)
 +  {
++    if (fdefer && FCached(r, half))
++    {
++      c.LocalGet(local_f64);
++      c.LocalSet(L_PS0 + 2 * r + half);
++      fdirty |= 1ull << (2 * r + half);
++      return;
++    }
 +    c.I32ConstU(m.ppc);
 +    c.LocalGet(local_f64);
 +    c.F64Store(PSOff(r, half));
@@ -1610,6 +1649,14 @@ index 0000000..5f299ac
 +  }
 +  void StorePSBitsFromLocal(u32 r, u32 half, u32 local_i64)
 +  {
++    if (fdefer && FCached(r, half))
++    {
++      c.LocalGet(local_i64);
++      c.F64ReinterpretI64();
++      c.LocalSet(L_PS0 + 2 * r + half);
++      fdirty |= 1ull << (2 * r + half);
++      return;
++    }
 +    c.I32ConstU(m.ppc);
 +    c.LocalGet(local_i64);
 +    c.I64Store(PSOff(r, half));
@@ -2163,7 +2210,14 @@ index 0000000..5f299ac
 +  var v = globalThis.DOLPHIN_WASM_JIT_FPRCACHE;
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
++EM_JS(void, dolphin_wasm_jit_count_loop, (), { Module.wasmJitLoops = (Module.wasmJitLoops || 0) + 1; });
 +static bool s_fpr_cache = true;
++// DOLPHIN_WASM_JIT_FPR_DEFER=0: write every FPR store through to PowerPCState.
++EM_JS(int, dolphin_wasm_jit_fpr_defer, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_FPR_DEFER;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_fpr_defer = true;
 +// DOLPHIN_WASM_JIT_INLINE_CHECKFPU=0: keep the FPU check as a callback.
 +EM_JS(int, dolphin_wasm_jit_inline_checkfpu, (), {
 +  var v = globalThis.DOLPHIN_WASM_JIT_INLINE_CHECKFPU;
@@ -2239,6 +2293,8 @@ index 0000000..5f299ac
 +    c.End();
 +    if (reads_gprs)
 +      e.Flush(true);
++    else
++      e.FlushF(true);  // the Interpreter reads FPRs from PowerPCState
 +    fallback();
 +    c.End();
 +    return true;
@@ -3881,6 +3937,7 @@ index 0000000..5f299ac
 +  const int mode = dolphin_wasm_jit_mode();
 +  s_disabled_groups = static_cast<u32>(dolphin_wasm_jit_disabled_groups());
 +  s_fpr_cache = dolphin_wasm_jit_fprcache() != 0;
++  s_fpr_defer = dolphin_wasm_jit_fpr_defer() != 0;
 +  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
 +  if (mode <= 0)
 +  {
@@ -3946,6 +4003,7 @@ index 0000000..5f299ac
 +
 +  CodeWriter c;
 +  Emitter emitter(c, machine);
++  emitter.fdefer = s_fpr_cache && s_fpr_defer;
 +  auto call_callback = [&](AnyCallback cb, const u8* payload) {
 +    // if (cb(ppc_state, payload) == 0) return;
 +    emitter.Flush();
@@ -4171,10 +4229,84 @@ index 0000000..5f299ac
 +  };
 +  struct Region
 +  {
-+    u32 target;
++    u32 target;  // loops: the address of the back-branch (the loop's last instruction)
 +    u32 loaded0;
 +    u64 floaded0;
++    bool is_loop = false;
++    u32 head = 0;  // loops: the first instruction
 +  };
++  // Loops inside the block: a taken conditional branch back to an earlier
++  // instruction of straight-line code in this block. Instead of leaving the
++  // block (and coming back through the dispatcher every iteration), the
++  // region from the target to the branch becomes a WebAssembly loop.
++  // head -> back-branch address (the outermost when several share a head).
++  std::map<u32, u32> loop_heads;
++  if (scan_ok && !branch_watch && (block.feature_flags & FEATURE_FLAG_PERFMON) == 0 &&
++      WebGLDebugFlag("DOLPHIN_WASM_JIT_LOOPS", 1) != 0)
++  {
++    std::vector<std::pair<u32, u32>> cand;
++    for (std::size_t j = 1; j < scan.size(); j++)
++    {
++      if (scan[j].cb != AnyCallbackCast(EndBlockIfTaken))
++        continue;
++      std::size_t k = j;
++      while (k > 0 && scan[k - 1].pc == 0)
++        k--;
++      if (k == 0)
++        continue;
++      k--;  // the branch instruction
++      const auto& bop = *reinterpret_cast<const InterpretOperands*>(scan[k].p + sizeof(AnyCallback));
++      const UGeckoInstruction bi = bop.inst;
++      if (bi.OPCD != 16 || bi.LK)
++        continue;
++      const u32 bpc = scan[k].pc;
++      const u32 tgt = u32(SignExt16(s16(bi.BD << 2))) + (bi.AA ? 0 : bpc);
++      const auto& eop = *reinterpret_cast<const EndBlockIfTakenOperands*>(scan[j].p + sizeof(AnyCallback));
++      if (tgt >= bpc || tgt == block.effectiveAddress || eop.fallthrough_pc != bpc + 4)
++        continue;
++      // walk back: consecutive addresses down to the target, no block ends
++      u32 expect = bpc;
++      bool ok = false;
++      for (std::size_t m = k + 1; m-- > 0;)
++      {
++        const auto& se = scan[m];
++        if (se.cb == AnyCallbackCast(EndBlock<false>) || se.cb == AnyCallbackCast(EndBlock<true>) ||
++            se.cb == AnyCallbackCast(HLEFunction) || se.cb == AnyCallbackCast(WriteBrokenBlockNPC) ||
++            se.cb == AnyCallbackCast(CheckIdle))
++          break;
++        if (se.pc == 0)
++          continue;
++        if (se.pc != expect)
++          break;
++        if (se.pc == tgt)
++        {
++          ok = true;
++          break;
++        }
++        expect -= 4;
++      }
++      if (ok)
++        cand.push_back({tgt, bpc});
++    }
++    // keep properly nested loops (outermost first: earliest head, latest end)
++    std::sort(cand.begin(), cand.end(), [](auto a, auto b) {
++      return a.first != b.first ? a.first < b.first : a.second > b.second;
++    });
++    std::vector<std::pair<u32, u32>> kept;
++    for (const auto& lc : cand)
++    {
++      if (loop_heads.count(lc.first))
++        continue;  // another back-branch to the same head: it uses that loop
++      bool nests = true;
++      for (const auto& kl : kept)
++        if (lc.first <= kl.second && lc.second > kl.second)  // overlaps without nesting
++          nests = false;
++      if (!nests)
++        continue;
++      kept.push_back(lc);
++      loop_heads[lc.first] = lc.second;
++    }
++  }
 +  std::vector<Region> regions;
 +  u32 prev_pc = 0;
 +  UGeckoInstruction prev_inst{};
@@ -4191,10 +4323,21 @@ index 0000000..5f299ac
 +      c.LocalGet(L_GPR0 + reg);
 +      c.I32Store(machine.gpr + 4 * reg);
 +    }
++    // same for FPR halves first cached in here
++    const u64 fspill = emitter.fdirty & ~r.floaded0;
++    for (u32 b = 0; b < 64; b++)
++    {
++      if (!((fspill >> b) & 1))
++        continue;
++      c.I32ConstU(ppc);
++      c.LocalGet(L_PS0 + b);
++      c.F64Store(machine.ps + 8 * b);
++    }
 +    c.End();
 +    emitter.loaded &= r.loaded0;
 +    emitter.dirty &= emitter.loaded;
 +    emitter.floaded &= r.floaded0;  // FPRs first cached in here: unknown after it
++    emitter.fdirty &= emitter.floaded;
 +  };
 +  while (p < end)
 +  {
@@ -4204,8 +4347,26 @@ index 0000000..5f299ac
 +    if (cb == AnyCallbackCast(Interpret<false>) || cb == AnyCallbackCast(Interpret<true>))
 +    {
 +      const auto& op = *reinterpret_cast<const InterpretOperands*>(payload);
-+      while (!regions.empty() && regions.back().target == op.current_pc)
++      while (!regions.empty() && !regions.back().is_loop && regions.back().target == op.current_pc)
 +        close_region();
++      // A loop starts here: registers are written back and forgotten, so
++      // every iteration starts from the same state.
++      if (const auto lh = loop_heads.find(op.current_pc); lh != loop_heads.end())
++      {
++        const u32 loop_end = lh->second;
++        bool fits = true;  // everything open must end after the loop
++        for (const auto& r : regions)
++          if (r.is_loop ? r.target < loop_end : r.target <= loop_end)
++            fits = false;
++        if (fits)
++        {
++          emitter.Flush();
++          emitter.Invalidate();
++          c.Loop();
++          regions.push_back({loop_end, 0, 0, true, op.current_pc});
++          dolphin_wasm_jit_count_loop();
++        }
++      }
 +      prev_pc = op.current_pc;
 +      prev_inst = op.inst;
 +      if (cb == AnyCallbackCast(Interpret<true>))
@@ -4270,6 +4431,49 @@ index 0000000..5f299ac
 +                               u32(SignExt16(s16(prev_inst.BD << 2))) +
 +                                   (prev_inst.AA ? 0 : prev_pc) :
 +                               0;
++        // Back to the head of an enclosing loop: run another iteration if
++        // the time slice allows, else leave the block like EndBlock.
++        std::size_t li = regions.size();
++        if (target && target < prev_pc && op.fallthrough_pc == prev_pc + 4)
++          for (std::size_t r = regions.size(); r-- > 0;)
++            if (regions[r].is_loop && regions[r].head == target)
++            {
++              li = r;
++              break;
++            }
++        if (li < regions.size())
++        {
++          const u32 iter = (prev_pc - target) / 4 + 1;  // cycles charged per iteration
++          c.I32ConstU(ppc);
++          c.I32Load(machine.npc);
++          c.I32ConstU(op.fallthrough_pc);
++          c.I32Ne();
++          c.If();
++          c.I32ConstU(ppc);
++          c.I32Load(machine.downcount);
++          c.I32ConstU(iter);
++          c.I32Sub();
++          c.LocalTee(L_T);
++          c.I32Const(0);
++          c.I32GtS();
++          c.If();
++          c.I32ConstU(ppc);
++          c.LocalGet(L_T);
++          c.I32Store(machine.downcount);
++          emitter.Flush(true);
++          c.Br(2 + static_cast<u32>(regions.size() - 1 - li));
++          c.End();
++          end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
++                           1 + static_cast<u32>(regions.size()), true);
++          c.End();
++          if (regions.back().is_loop && regions.back().target == prev_pc)
++          {
++            c.End();  // the loop
++            regions.pop_back();
++          }
++          p = payload + size;
++          continue;
++        }
 +        if (!branch_watch && target > prev_pc && op.fallthrough_pc == prev_pc + 4 &&
 +            (regions.empty() || target <= regions.back().target) &&
 +            target_ahead(p, prev_pc, target))
@@ -4345,7 +4549,15 @@ index 0000000..5f299ac
 +  }
 +
 +  while (!regions.empty())  // not expected: targets are checked to be ahead
++  {
++    if (regions.back().is_loop)
++    {
++      c.End();
++      regions.pop_back();
++      continue;
++    }
 +    close_region();
++  }
 +  c.End();        // loop
 +  c.I32Const(0);  // not reached: every block ends in EndBlock
 +  char name[24];
@@ -4787,6 +4999,49 @@ index 8860a42..3a7abea 100644
    // Get the normal entry for the block associated with the current program
    // counter. This will JIT code if necessary. (This is the reference
    // implementation; high-performance JITs will want to use a custom
+diff --git a/Source/Core/Core/PowerPC/PPCAnalyst.cpp b/Source/Core/Core/PowerPC/PPCAnalyst.cpp
+index 386e349..64f0de3 100644
+--- a/Source/Core/Core/PowerPC/PPCAnalyst.cpp
++++ b/Source/Core/Core/PowerPC/PPCAnalyst.cpp
+@@ -895,7 +895,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+       {
+         code[i].branchTo = code[caller].address + 4;
+         if ((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION) &&
+-            numFollows < BRANCH_FOLLOWING_THRESHOLD)
++            numFollows < m_branch_follow_limit)
+         {
+           // bclrx with unconditional branch = return
+           // Follow it if we can propagate the LR value of the last CALL instruction.
+@@ -949,7 +949,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+     code[i].branchIsIdleLoop =
+         code[i].branchTo == block->m_address && IsBusyWaitLoop(block, code, i);
+ 
+-    if (follow && numFollows < BRANCH_FOLLOWING_THRESHOLD)
++    if (follow && numFollows < m_branch_follow_limit)
+     {
+       // Follow the unconditional branch.
+       numFollows++;
+diff --git a/Source/Core/Core/PowerPC/PPCAnalyst.h b/Source/Core/Core/PowerPC/PPCAnalyst.h
+index f9081ba..002b77b 100644
+--- a/Source/Core/Core/PowerPC/PPCAnalyst.h
++++ b/Source/Core/Core/PowerPC/PPCAnalyst.h
+@@ -182,6 +182,8 @@ public:
+   bool HasOption(AnalystOption option) const { return !!(m_options & option); }
+   void SetDebuggingEnabled(bool enabled) { m_is_debugging_enabled = enabled; }
+   void SetBranchFollowingEnabled(bool enabled) { m_enable_branch_following = enabled; }
++  // How many unconditional branches/calls/returns one block may follow.
++  void SetBranchFollowLimit(u32 limit) { m_branch_follow_limit = limit; }
+   void SetFloatExceptionsEnabled(bool enabled) { m_enable_float_exceptions = enabled; }
+   void SetDivByZeroExceptionsEnabled(bool enabled) { m_enable_div_by_zero_exceptions = enabled; }
+   u32 Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer, std::size_t block_size) const;
+@@ -206,6 +208,7 @@ private:
+ 
+   bool m_is_debugging_enabled = false;
+   bool m_enable_branch_following = false;
++  u32 m_branch_follow_limit = 2;
+   bool m_enable_float_exceptions = false;
+   bool m_enable_div_by_zero_exceptions = false;
+ };
 diff --git a/Source/Core/DolphinLibretro/Audio.cpp b/Source/Core/DolphinLibretro/Audio.cpp
 index 04deefa..4e18385 100644
 --- a/Source/Core/DolphinLibretro/Audio.cpp

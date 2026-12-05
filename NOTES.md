@@ -696,3 +696,22 @@ frame explicitly. Untestable headless (SwiftShader returns black for 1 and 2).
 - Shader precompile before start: turn on dolphin_wait_for_shaders only when a
   GZ2E01.uidcache-style list exists, report progress to the page, add a console
   command to download a game's list so lists can be bundled with the site.
+
+## JIT: loops inside blocks, deferred FPR stores, branch-follow limit
+- Loops: a conditional branch back to an earlier instruction of straight-line
+  code in the same block becomes a WebAssembly `loop` (registers flushed and
+  forgotten at the head; each taken back-branch charges (end-head)/4+1 cycles
+  and continues while downcount > 0, else leaves like EndBlock). Before, every
+  iteration left the block and came back through the dispatcher. Properly
+  nested loops only; forward regions inside a loop must end inside it.
+  DOLPHIN_WASM_JIT_LOOPS=0 turns it off. Module.wasmJitLoops counts them.
+- Deferred FPR stores: stores to cached FPR halves only update the local and
+  mark it dirty; Flush writes them back (also before Interpreter fallbacks and
+  at region ends). DOLPHIN_WASM_JIT_FPR_DEFER=0 = write-through.
+- DOLPHIN_WASM_JIT_FOLLOW=<n>: unconditional branches/calls/returns a block may
+  follow (default 2, Dolphin's). Larger = longer blocks, more compile work.
+Checksums unchanged on fpbench/brtest with each switch on and off; speed on
+those micro tests is within noise, so real games decide.
+Not done: per-exit "last target" cache (saves ~2 loads per block exit, needs
+cache validation against reused block memory; loops remove the hottest case),
+remaining Interpreter fallbacks (~0.6% of time, mostly mtmsr).
