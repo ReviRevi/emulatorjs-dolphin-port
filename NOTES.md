@@ -549,3 +549,29 @@ backend never starts and a save dereferences a null framebuffer manager.)
   return the next block; `CheckIdle` is handled).
 
 Headless: baseball menu FIFO replay renders identically with all three on.
+
+### GPU worker (experimental, `DOLPHIN_GPU_WORKER=1` with `DOLPHIN_DUALCORE=1`)
+
+The WebGPU device and the GPU loop move to their own pthread worker:
+- Spawned from the WebGPU static initializer (the worker's `requestAdapter`
+  only completes while the page thread runs its event loop, so it must start
+  long before the backend initializes; blocking the page thread while waiting
+  for it deadlocked). Page flags (`DOLPHIN_*`) are copied into the worker.
+- The worker returns to its event loop after every GPU slice
+  (`FifoManager::RunGpuSlice(3000)`), driven by a MessageChannel; WebGPU
+  promises, readbacks and proxied calls run between slices.
+- All backend calls from other threads are proxied to the worker (owner
+  thread `s_wgpu_owner`). Save states run their whole DoState on the worker.
+- Frames: the worker copies the backbuffer to an OffscreenCanvas,
+  `transferToImageBitmap()`, and posts it to the page with the worker's own
+  `postMessage` (transferred). The page listens on the pthread workers; in
+  `retro_run` it waits (max 100 ms) for the CPU to finish the frame, draws the
+  newest bitmap into RetroArch's framebuffer and calls `video_cb`.
+- On the page thread the CPU waits no longer pump the GPU loop; the worker
+  services the GPU.
+- JS exceptions in `present`/`exec` are caught: a throw in a proxied call
+  would leave the caller waiting forever.
+
+Headless: runs, 30 saves OK, every frame received and drawn (540/540), but the
+picture can't be checked in SwiftShader (WebGPU canvas content reads blank
+there, as with the canvas present path).
