@@ -575,3 +575,13 @@ The WebGPU device and the GPU loop move to their own pthread worker:
 Headless: runs, 30 saves OK, every frame received and drawn (540/540), but the
 picture can't be checked in SwiftShader (WebGPU canvas content reads blank
 there, as with the canvas present path).
+
+### Dual core: main-thread watchdogs
+
+Reports of random tab lockups only in dual core. The browser thread now never
+waits unbounded in the GPU loop: `retro_run` bounds `RunGpuLoop()` to 500 ms
+(`SetGpuLoopDeadline`); on expiry it logs `[dolphin] GPU loop watchdog ...`
+with the CPU state, CPU idle flag and FIFO distance, and returns (the next
+frame carries on). Waits that can't safely be cut short log once after 2 s with
+a stack trace instead: CPU pause (`WaitForCPUThreadIdle`, now also a timed wait
+in GPU-worker mode) and `RunOnCPUThread` jobs.
