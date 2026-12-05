@@ -598,3 +598,21 @@ the main thread returned: forever before the watchdog (the tab lockups), 500 ms
 with it. The GPU loop, CPU-pause waits, CPU-job waits and the GPU-worker frame
 wait now call `emscripten_main_thread_process_queued_calls()`. The watchdogs
 stay as a safety net.
+
+### Twilight Princess profile (dual core, 2026-12-04) and FPR caching
+
+Trace: the CPU thread is ~91% busy (82% running compiled code, 9% parked at
+frame ends); the main thread spends ~60% of its time waiting for it. So the
+game is CPU-bound, and the cost is spread thin over the compiled blocks
+themselves (68.7% of CPU-thread samples, no single hot block above 1.3%), plus
+~10% dispatcher (`CachedInterpreter::Run` self 8.6%, block lookup 1.1%) and
+~4% compiling new blocks. Interpreter fallbacks: 0.6% (the fallback list is
+static per-block counts: mtmsr 392, mftb 68, sc 30, mtspr 28, ... all rare at
+run time).
+
+First change: paired-single registers are cached in wasm locals within a block
+(write-through: `UseF` at an instruction's top level for the FPRs it may use,
+reads from the local, stores to both; refreshed after Interpreter calls,
+invalidated after callbacks, narrowed after forward-branch regions). Off with
+`DOLPHIN_WASM_JIT_FPRCACHE=0`. fpbench/brtest checksums unchanged (single and
+dual core); no measurable change headless (that test is GPU-bound there).

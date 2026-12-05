@@ -1079,10 +1079,10 @@ index 3b4c4a0..382db62 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000..0a97feb
+index 0000000..8fa8f7f
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3134 @@
+@@ -0,0 +1,3238 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1240,7 +1240,8 @@ index 0000000..0a97feb
 +  L_F3,
 +  L_F4,
 +  L_F5,
-+  L_F64_END,
++  L_PS0,  // ps0/ps1 of f0..f31 cached in locals (Emitter::UseF), index 2*r+half
++  L_F64_END = L_PS0 + 64,
 +};
 +constexpr u32 L_I64_COUNT = L_I64_END - L_X;
 +constexpr u32 L_F64_COUNT = L_F64_END - L_F0;
@@ -1344,7 +1345,7 @@ index 0000000..0a97feb
 +      dirty = 0;
 +  }
 +  // After something that may have written registers in PowerPCState.
-+  void Invalidate() { loaded = dirty = 0; }
++  void Invalidate() { loaded = dirty = 0; floaded = 0; }
 +  // Reload r from PowerPCState into its local (it stays marked loaded).
 +  void Reload(u32 r)
 +  {
@@ -1518,15 +1519,59 @@ index 0000000..0a97feb
 +
 +
 +  // ---- floating point ----
-+  // Paired-single registers stay in PowerPCState (not cached in locals).
++  // Paired-single registers: write-through cache in locals. UseF loads a
++  // register's two halves into locals; it's only called at the start of an
++  // instruction (top level), so a cached value is valid on every path. Reads
++  // use the local when cached, else PowerPCState. Stores always go to
++  // PowerPCState too (no dirty state), and update the local when cached.
++  // Anything that may write PowerPCState FPRs invalidates (Invalidate) or
++  // refreshes (ReloadF) the cache.
 +  u32 PSOff(u32 r, u32 half) const { return m.ps + 16 * r + 8 * half; }
++  u64 floaded = 0;
++  bool FCached(u32 r, u32 half) const { return (floaded >> (2 * r + half)) & 1; }
++  void UseF(u32 r)
++  {
++    for (u32 h = 0; h < 2; h++)
++    {
++      if (FCached(r, h))
++        continue;
++      c.I32ConstU(m.ppc);
++      c.F64Load(PSOff(r, h));
++      c.LocalSet(L_PS0 + 2 * r + h);
++      floaded |= 1ull << (2 * r + h);
++    }
++  }
++  // Re-read every cached FPR from PowerPCState (after an Interpreter call on
++  // one path, so both paths agree afterwards).
++  void ReloadF()
++  {
++    for (u32 b = 0; b < 64; b++)
++    {
++      if (!((floaded >> b) & 1))
++        continue;
++      c.I32ConstU(m.ppc);
++      c.F64Load(PSOff(b / 2, b % 2));
++      c.LocalSet(L_PS0 + b);
++    }
++  }
 +  void PushPS(u32 r, u32 half)  // as f64
 +  {
++    if (FCached(r, half))
++    {
++      c.LocalGet(L_PS0 + 2 * r + half);
++      return;
++    }
 +    c.I32ConstU(m.ppc);
 +    c.F64Load(PSOff(r, half));
 +  }
 +  void PushPSBits(u32 r, u32 half)  // as i64
 +  {
++    if (FCached(r, half))
++    {
++      c.LocalGet(L_PS0 + 2 * r + half);
++      c.I64ReinterpretF64();
++      return;
++    }
 +    c.I32ConstU(m.ppc);
 +    c.I64Load(PSOff(r, half));
 +  }
@@ -1535,12 +1580,23 @@ index 0000000..0a97feb
 +    c.I32ConstU(m.ppc);
 +    c.LocalGet(local_f64);
 +    c.F64Store(PSOff(r, half));
++    if (FCached(r, half))
++    {
++      c.LocalGet(local_f64);
++      c.LocalSet(L_PS0 + 2 * r + half);
++    }
 +  }
 +  void StorePSBitsFromLocal(u32 r, u32 half, u32 local_i64)
 +  {
 +    c.I32ConstU(m.ppc);
 +    c.LocalGet(local_i64);
 +    c.I64Store(PSOff(r, half));
++    if (FCached(r, half))
++    {
++      c.LocalGet(local_i64);
++      c.F64ReinterpretI64();
++      c.LocalSet(L_PS0 + 2 * r + half);
++    }
 +  }
 +  // br_if `depth` if local f64 is NaN: NaNs and their FPSCR side effects are
 +  // left to the Interpreter.
@@ -2078,6 +2134,47 @@ index 0000000..0a97feb
 +static double WasmJitRsqrte(double b, double, double)
 +{
 +  return Common::ApproximateReciprocalSquareRoot(b);
++}
++
++// FPR register caching (page switch DOLPHIN_WASM_JIT_FPRCACHE=0 turns it off).
++EM_JS(int, dolphin_wasm_jit_fprcache, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_FPRCACHE;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_fpr_cache = true;
++
++static void PrefetchFPRs(Emitter& e, UGeckoInstruction inst)
++{
++  switch (inst.OPCD)
++  {
++  case 4:   // paired singles
++  case 59:  // single
++  case 63:  // double
++    e.UseF(inst.FD);
++    e.UseF(inst.FA);
++    e.UseF(inst.FB);
++    e.UseF(inst.FC);
++    break;
++  case 48: case 49: case 50: case 51:  // lfs(u) lfd(u)
++  case 52: case 53: case 54: case 55:  // stfs(u) stfd(u)
++  case 56: case 57: case 60: case 61:  // psq_l(u) psq_st(u)
++    e.UseF(inst.FD);
++    break;
++  case 31:
++    switch (inst.SUBOP10)
++    {
++    case 535: case 567: case 599: case 631:  // lfsx lfsux lfdx lfdux
++    case 663: case 695: case 727: case 759:  // stfsx stfsux stfdx stfdux
++    case 983:                                // stfiwx
++      e.UseF(inst.FD);
++      break;
++    default:
++      break;
++    }
++    break;
++  default:
++    break;
++  }
 +}
 +
 +static bool EmitInlineFP(Emitter& e, UGeckoInstruction inst, bool& handled,
@@ -3737,6 +3834,7 @@ index 0000000..0a97feb
 +  using namespace WasmJit;
 +  const int mode = dolphin_wasm_jit_mode();
 +  s_disabled_groups = static_cast<u32>(dolphin_wasm_jit_disabled_groups());
++  s_fpr_cache = dolphin_wasm_jit_fprcache() != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -4028,6 +4126,7 @@ index 0000000..0a97feb
 +  {
 +    u32 target;
 +    u32 loaded0;
++    u64 floaded0;
 +  };
 +  std::vector<Region> regions;
 +  u32 prev_pc = 0;
@@ -4048,6 +4147,7 @@ index 0000000..0a97feb
 +    c.End();
 +    emitter.loaded &= r.loaded0;
 +    emitter.dirty &= emitter.loaded;
++    emitter.floaded &= r.floaded0;  // FPRs first cached in here: unknown after it
 +  };
 +  while (p < end)
 +  {
@@ -4077,7 +4177,11 @@ index 0000000..0a97feb
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.inst)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(op.func)));
 +        c.CallIndirect(TYPE_V_II);
++        emitter.ReloadF();  // it may have written FPRs (this may be one path only)
 +      };
++      // Cache the FPRs this instruction may touch, at its top level.
++      if (s_fpr_cache)
++        PrefetchFPRs(emitter, op.inst);
 +      if (!(mode >= 2 && EmitInline(emitter, op.inst, op.current_pc, branch_watch,
 +                                     call_interpreter)))
 +      {
@@ -4123,7 +4227,7 @@ index 0000000..0a97feb
 +        {
 +          // taken: npc != fall-through -> jump ahead within the block
 +          emitter.Flush(true);
-+          regions.push_back({target, emitter.loaded});
++          regions.push_back({target, emitter.loaded, emitter.floaded});
 +          c.Block();
 +          c.I32ConstU(ppc);
 +          c.I32Load(machine.npc);
