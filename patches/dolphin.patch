@@ -6177,10 +6177,10 @@ index 0000000..d0dff41
 +)
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
 new file mode 100644
-index 0000000..3d67444
+index 0000000..fc7187d
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
-@@ -0,0 +1,1327 @@
+@@ -0,0 +1,1334 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -6854,7 +6854,7 @@ index 0000000..3d67444
 +  var onmsg = function(e) {
 +    var d = e.data;
 +    if (!d || !d.wgpuFrame) return;
-+    if (M.latest && M.latest.b) M.latest.b.close();
++    if (M.latest && M.latest.b && M.latest !== M.cur) M.latest.b.close();
 +    M.latest = d;
 +    M.recv = (M.recv || 0) + 1;
 +  };
@@ -6867,9 +6867,17 @@ index 0000000..3d67444
 +// Returns (w << 16) | h, or 0 when no new frame arrived.
 +EM_JS(int, wgpu_main_present, (unsigned fbo), {
 +  var M = Module.__wgpuMain;
-+  if (!M || !M.latest || typeof GLctx === 'undefined') return 0;
-+  var f = M.latest; M.latest = null;
-+  M.drawn = (M.drawn || 0) + 1;
++  if (!M || typeof GLctx === 'undefined') return 0;
++  // No new frame (30 fps games draw every other field): draw the last one
++  // again rather than a duplicate-frame callback, which left the
++  // framebuffer cleared (strobing).
++  if (M.latest) {
++    if (M.cur && M.cur.b && M.cur !== M.latest) M.cur.b.close();
++    M.cur = M.latest; M.latest = null;
++    M.drawn = (M.drawn || 0) + 1;
++  }
++  var f = M.cur;
++  if (!f) return 0;
 +  var gl = GLctx;
 +  if (!M.glTex) { M.glTex = gl.createTexture(); M.glFbo = gl.createFramebuffer(); }
 +  var pTex = gl.getParameter(gl.TEXTURE_BINDING_2D), pRead = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
@@ -6877,8 +6885,7 @@ index 0000000..3d67444
 +      pPBO = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
 +  gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
 +  gl.bindTexture(gl.TEXTURE_2D, M.glTex);
-+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.b);
-+  f.b.close();
++  if (f !== M.uploaded) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.b); f.b.close(); M.uploaded = f; }
 +  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, M.glFbo);
 +  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, M.glTex, 0);
 +  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbo ? GL.framebuffers[fbo] : null);

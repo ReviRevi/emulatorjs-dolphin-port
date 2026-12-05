@@ -616,3 +616,10 @@ reads from the local, stores to both; refreshed after Interpreter calls,
 invalidated after callbacks, narrowed after forward-branch regions). Off with
 `DOLPHIN_WASM_JIT_FPRCACHE=0`. fpbench/brtest checksums unchanged (single and
 dual core); no measurable change headless (that test is GPU-bound there).
+
+GPU worker fix: 30 fps games strobed (every other frame one solid color). On
+frames with no new picture retro_run sent a duplicate-frame callback, which
+left RetroArch's framebuffer cleared. It now redraws the last picture (kept
+as an uploaded GL texture; the bitmap is closed after upload). User report:
+worker mode was slightly slower than without it in Twilight Princess, which
+fits the profile (CPU-bound, main thread mostly waiting).
