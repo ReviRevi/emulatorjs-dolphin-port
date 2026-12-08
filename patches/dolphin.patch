@@ -7197,10 +7197,10 @@ index 0000000..d0dff41
 +)
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
 new file mode 100644
-index 0000000000..45536dcb4f
+index 0000000000..18b9272d6a
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
-@@ -0,0 +1,1565 @@
+@@ -0,0 +1,1568 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7258,6 +7258,9 @@ index 0000000000..45536dcb4f
 +    nagaB64: UTF8ToString(b64 >>> 0)
 +  };
 +  Module.__wgpu = (new Function('env', UTF8ToString(runtime >>> 0)))(env);
++  // Background shader/pipeline compilation, for readouts and the console:
++  //   EJS_emulator.Module.dolphinShaderStats()
++  Module.dolphinShaderStats = function() { return Module.__wgpu && Module.__wgpu.shaderStats ? Module.__wgpu.shaderStats() : null; };
 +  Module.__wgpu.kick();
 +});
 +EM_JS(int, wgpu_state_js, (), { return Module.__wgpu ? Module.__wgpu.state() : 0; });
@@ -9007,10 +9010,10 @@ index 0000000000..a61222af21
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPURuntime.js b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
 new file mode 100644
-index 0000000000..b5df600e4b
+index 0000000000..39ce9ca0e2
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
-@@ -0,0 +1,1220 @@
+@@ -0,0 +1,1246 @@
 +// WebGPU backend runtime for Dolphin (browser side). Evaluated once with `env`:
 +//   env.heap()  -> current HEAPU8      env.gl() -> current WebGL context (RetroArch's)
 +//   env.GL      -> Emscripten GL object tables    env.str(ptr) -> UTF8ToString
@@ -9793,10 +9796,36 @@ index 0000000000..b5df600e4b
 +  }
 +  return L;
 +}
++// Background shader work, for the readout (Module.dolphinShaderStats()).
++// A wave is the pipelines queued since the queue was last empty (e.g. a new
++// area's shaders): progress is done / total of the current wave.
++var wave = { total: 0, done: 0 };
++function pipeQueued(rec) {
++  if (!stats.asyncPending) { wave.total = 0; wave.done = 0; }
++  wave.total++;
++  stats.asyncPending = (stats.asyncPending || 0) + 1;
++  if (rec.usage === 1) stats.uberPending = (stats.uberPending || 0) + 1;
++}
++function pipeDone(rec, ok) {
++  stats.asyncPending--;
++  if (rec.usage === 1) stats.uberPending--;
++  wave.done++;
++  if (ok) bump('asyncReady'); else bump('asyncFailed');
++}
++W.shaderStats = function() {
++  return {
++    pending: stats.asyncPending | 0,     // pipelines not ready yet (translating or compiling)
++    translating: xwJobs.size,            // shaders in the GLSL -> WGSL worker
++    uberPending: stats.uberPending | 0,  // ubershader pipelines among them
++    waveDone: wave.done, waveTotal: wave.total,
++    ready: stats.asyncReady | 0, failed: (stats.asyncFailed | 0) + (stats.shaderFails | 0),
++    skippedDraws: stats.skipped | 0,     // draws with no ready pipeline (running total)
++  };
++};
 +// Fills in rec (layout, flags) and creates its pipeline; async: rec.pl is set
 +// when the pipeline is ready. Returns false if it can't be built.
 +function buildPipeline(rec, V, F, VF, raster, depth, blend, fbst, async) {
-+  if (V.failed || (F && F.failed)) { if (async) stats.asyncPending--; return false; }
++  if (V.failed || (F && F.failed)) { if (async) pipeDone(rec, false); return false; }
 +  var ents = {}, list = [];
 +  [V, F].forEach(function(S) { if (S) S.binds.forEach(function(b) { if (b.group === 1 && !ents[b.binding]) { var e = bindEntry(b); if (e) { ents[b.binding] = e; list.push(e); } } }); });
 +  list.sort(function(a, b) { return a.binding - b.binding; });
@@ -9831,8 +9860,8 @@ index 0000000000..b5df600e4b
 +  rec.fbfetch = list.some(function(e) { return e.binding === 24; });
 +  stats.pipelines++;
 +  if (async) {
-+    dev.createRenderPipelineAsync(desc).then(function(pl) { rec.pl = pl; stats.asyncPending--; },
-+      function(e) { stats.asyncPending--; err('async pipeline creation failed', e); });
++    dev.createRenderPipelineAsync(desc).then(function(pl) { rec.pl = pl; pipeDone(rec, true); },
++      function(e) { pipeDone(rec, false); err('async pipeline creation failed', e); });
 +    return true;
 +  }
 +  try { rec.pl = dev.createRenderPipeline(desc); } catch (e) { err('pipeline creation threw', e); return false; }
@@ -9851,7 +9880,7 @@ index 0000000000..b5df600e4b
 +  var async = usage !== 2 && !!dev.createRenderPipelineAsync && !globalThis.DOLPHIN_WEBGPU_SYNC_PIPELINES;
 +  if (async) {
 +    var id = put(rec), left = pending.length;
-+    stats.asyncPending = (stats.asyncPending || 0) + 1;
++    pipeQueued(rec);
 +    if (!left) buildPipeline(rec, V, F, VF, raster, depth, blend, fbst, true);
 +    else pending.forEach(function(S) {
 +      S.waiters.push(function() { if (--left === 0) buildPipeline(rec, V, F, VF, raster, depth, blend, fbst, true); });

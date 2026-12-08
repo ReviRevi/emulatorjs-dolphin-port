@@ -1024,3 +1024,13 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   wasm build; would need WebHID), and requiring one for motion games.
 - Untested on the real games here (no discs): DOLs (game ID "ID-<name>") boot
   and pass the checksums through the new paths.
+
+## Background shader readout (2026-12-07)
+- `EJS_emulator.Module.dolphinShaderStats()` (WebGPU): `pending` (pipelines
+  not ready: translating or compiling), `translating` (GLSL -> WGSL jobs in
+  the worker), `uberPending`, `waveDone`/`waveTotal` (progress of the current
+  wave: pipelines queued since the queue was last empty), `ready`, `failed`,
+  `skippedDraws` (running total of draws with no ready pipeline). Menu FIFO
+  headless: a 32-pipeline wave (29 uber) went 0 -> 32 over ~20 s, 0 failed, 0
+  skipped draws. The arcade page's stats overlay (backtick) shows it as a
+  `shader` line.
