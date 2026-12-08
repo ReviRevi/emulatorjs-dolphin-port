@@ -5947,7 +5947,7 @@ index 97ba667a1e..6cd4a928fa 100644
  }
  
 diff --git a/Source/Core/DolphinLibretro/Video.cpp b/Source/Core/DolphinLibretro/Video.cpp
-index a2366e7..1078f46 100644
+index a2366e7153..1dbb38a002 100644
 --- a/Source/Core/DolphinLibretro/Video.cpp
 +++ b/Source/Core/DolphinLibretro/Video.cpp
 @@ -3,6 +3,11 @@
@@ -5962,7 +5962,7 @@ index a2366e7..1078f46 100644
  
  #include <cassert>
  #include <memory>
-@@ -207,6 +212,17 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int
+@@ -207,6 +212,31 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int
        }
        INFO_LOG_FMT(VIDEO, "Video - SetHWRender - using {}", api_name);
        Config::SetBase(Config::MAIN_GFX_BACKEND, "OGL");
@@ -5975,12 +5975,26 @@ index a2366e7..1078f46 100644
 +      {
 +        Config::SetBase(Config::MAIN_GFX_BACKEND, "WebGPU");
 +        VideoBackendBase::ActivateBackend("WebGPU");
++        // Ubershaders: the GPU has room to spare, and they draw effects whose
++        // specialized pipeline is still being created (instead of skipping
++        // them). globalThis.DOLPHIN_UBERSHADERS = 1 (default): hybrid
++        // (ubershader until the specialized pipeline is ready), 2: ubershaders
++        // only, 0: the core option's mode. On the current layer, above the
++        // option's base value.
++        const int uber = WebGLDebugFlag("DOLPHIN_UBERSHADERS", 1);
++        if (uber == 1 || uber == 2)
++        {
++          Config::SetCurrent(Config::GFX_SHADER_COMPILATION_MODE,
++                             uber == 2 ? ShaderCompilationMode::SynchronousUberShaders :
++                                         ShaderCompilationMode::AsynchronousUberShaders);
++          INFO_LOG_FMT(VIDEO, "WebGPU: ubershaders ({})", uber == 2 ? "exclusive" : "hybrid");
++        }
 +      }
 +#endif
        success = true;
      }
      else
-@@ -556,6 +572,22 @@ bool Video_InitializeBackend()
+@@ -556,6 +586,22 @@ bool Video_InitializeBackend()
      return false;
    }
  
@@ -7006,10 +7020,10 @@ index 0000000..d0dff41
 +)
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
 new file mode 100644
-index 0000000000..92b5ad422c
+index 0000000000..45536dcb4f
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
-@@ -0,0 +1,1547 @@
+@@ -0,0 +1,1565 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7103,6 +7117,7 @@ index 0000000000..92b5ad422c
 +                                            fb >>> 0, usage);
 +      });
 +EM_JS(void, wgpu_pipeline_destroy_js, (int id), { Module.__wgpu.pipelineDestroy(id); });
++EM_JS(int, wgpu_pipeline_ready_js, (int id), { return Module.__wgpu.pipelineReady(id); });
 +EM_JS(void, wgpu_set_pipeline_js, (int id), { Module.__wgpu.setPipeline(id); });
 +EM_JS(void, wgpu_set_rings_js, (const void* dirty, const void* v, unsigned vs, const void* i, unsigned is,
 +       const void* u, unsigned us),
@@ -7924,6 +7939,23 @@ index 0000000000..92b5ad422c
 +{
 +  wgpu_pipeline_destroy(m_id);
 +}
++bool Pipeline::IsReady() const
++{
++  if (m_ready)
++    return true;
++  int r = 0;
++  if (!OnWgpuThread())
++  {
++    WgpuProxySync([&] { WgpuFlushCmds(); r = wgpu_pipeline_ready_js(m_id); });
++  }
++  else
++  {
++    WgpuFlushCmds();
++    r = wgpu_pipeline_ready_js(m_id);
++  }
++  m_ready = r != 0;
++  return m_ready;
++}
 +
 +VertexFormat::VertexFormat(const PortableVertexDeclaration& decl) : NativeVertexFormat(decl)
 +{
@@ -8559,10 +8591,10 @@ index 0000000000..92b5ad422c
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.h b/Source/Core/VideoBackends/WebGPU/WGPUBackend.h
 new file mode 100644
-index 0000000000..8847995c58
+index 0000000000..a61222af21
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.h
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,233 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -8686,9 +8718,13 @@ index 0000000000..8847995c58
 +  Pipeline(const AbstractPipelineConfig& config, int id) : AbstractPipeline(config), m_id(id) {}
 +  ~Pipeline() override;
 +  int GetId() const { return m_id; }
++  // Game pipelines are created asynchronously by the runtime; asks it until
++  // the pipeline exists, then remembers.
++  bool IsReady() const override;
 +
 +private:
 +  int m_id;
++  mutable bool m_ready = false;
 +};
 +
 +class VertexFormat final : public NativeVertexFormat
@@ -8794,10 +8830,10 @@ index 0000000000..8847995c58
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPURuntime.js b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
 new file mode 100644
-index 0000000000..39a862a36d
+index 0000000000..b5df600e4b
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
-@@ -0,0 +1,1150 @@
+@@ -0,0 +1,1220 @@
 +// WebGPU backend runtime for Dolphin (browser side). Evaluated once with `env`:
 +//   env.heap()  -> current HEAPU8      env.gl() -> current WebGL context (RetroArch's)
 +//   env.GL      -> Emscripten GL object tables    env.str(ptr) -> UTF8ToString
@@ -9232,6 +9268,70 @@ index 0000000000..39a862a36d
 +  return src;
 +}
 +// Replace fn(args) with f(args) where args may contain nested parentheses.
++// Index of the brace matching the '{' at `open` (comments aren't expected:
++// glslang's preprocessing has removed them).
++function matchBrace(src, open) {
++  for (var i = open, d = 0; i < src.length; i++) {
++    var ch = src[i];
++    if (ch === '{') d++;
++    else if (ch === '}' && --d === 0) return i;
++  }
++  return -1;
++}
++// Switch statements naga's GLSL front end can't take (ubershaders): a case
++// that returns counts as falling through (even with a break after the
++// return), and WGSL has no fall-through. Dolphin's are non-void functions
++// whose body ends in a switch where every case returns; those become
++//   T _sw_r = T(0); switch (...) { case X: _sw_r = ...; break; ... } return _sw_r;
++// Index of the brace matching the '{' at `open` (glslang has removed comments).
++function matchBrace(src, open) {
++  for (var i = open, d = 0; i < src.length; i++) {
++    var ch = src[i];
++    if (ch === '{') d++;
++    else if (ch === '}' && --d === 0) return i;
++  }
++  return -1;
++}
++// Rewrites the cases of the switch body `body`: a top-level case ending in
++// `return X;` -> `_sw_r = X; break;`.
++function switchReturnsToAssign(body) {
++  var labels = [], d = 0, lab = /\b(?:case\b[^:]*|default\s*):/g, l;
++  for (var i = 0; i < body.length; i++) {
++    var ch = body[i];
++    if (ch === '{' || ch === '(') d++;
++    else if (ch === '}' || ch === ')') d--;
++    else if (d === 0 && (body.startsWith('case', i) || body.startsWith('default', i)) && !/\w/.test(body[i - 1] || ' ')) {
++      lab.lastIndex = i;
++      if ((l = lab.exec(body)) && l.index === i) { labels.push([i, i + l[0].length]); i += l[0].length - 1; }
++    }
++  }
++  if (!labels.length) return body;
++  var out = body.slice(0, labels[0][1]);
++  for (var k = 0; k < labels.length; k++) {
++    var seg = body.slice(labels[k][1], k + 1 < labels.length ? labels[k + 1][0] : body.length);
++    seg = seg.replace(/\breturn\b([^;]*);(\s*)$/, '_sw_r = $1; break;$2');
++    out += seg + (k + 1 < labels.length ? body.slice(labels[k + 1][0], labels[k + 1][1]) : '');
++  }
++  return out;
++}
++function fixSwitches(src) {
++  var fre = /(^|\n)\s*((?:[iu]?vec[234]|float|int|uint|bool))\s+(\w+)\s*\([^)]*\)\s*\{/g, f, res = '', p2 = 0;
++  while ((f = fre.exec(src))) {
++    var o = f.index + f[0].length - 1, c = matchBrace(src, o);
++    if (c < 0) break;
++    var inner = src.slice(o + 1, c).replace(/\s+$/, ''), sw = inner.lastIndexOf('switch');
++    var so = sw >= 0 ? inner.indexOf('{', sw) : -1;
++    if (/\}$/.test(inner) && so >= 0 && matchBrace(inner, so) === inner.length - 1 &&
++        /\breturn\b/.test(inner.slice(so))) {
++      var T = f[2];
++      inner = inner.slice(0, so + 1) + switchReturnsToAssign(inner.slice(so + 1, inner.length - 1)) + '}';
++      res += src.slice(p2, o + 1) + ' ' + T + ' _sw_r = ' + T + '(0);' + inner + '\n  return _sw_r;\n';
++      p2 = c;
++    }
++    fre.lastIndex = c + 1;
++  }
++  return res + src.slice(p2);
++}
 +function replaceCalls(src, fn, f) {
 +  var re = new RegExp('\\b' + fn + '\\s*\\(', 'g'), out = '', last = 0, m;
 +  while ((m = re.exec(src))) {
@@ -9261,7 +9361,8 @@ index 0000000000..39a862a36d
 +}
 +function cacheOn() { var v = globalThis.DOLPHIN_WEBGPU_SHADER_CACHE; return (v === undefined || !!+v) && typeof indexedDB !== 'undefined'; }
 +function cacheInit() {
-+  wver = hash53(translate.toString() + splitSamplers.toString() + fixUniformBools.toString() + replaceCalls.toString());
++  wver = hash53(translate.toString() + splitSamplers.toString() + fixUniformBools.toString() + replaceCalls.toString() +
++                fixSwitches.toString() + matchBrace.toString() + switchReturnsToAssign.toString());
 +  if (!cacheOn()) return;
 +  try {
 +    var req = indexedDB.open('dolphin-wgsl', 1);
@@ -9309,6 +9410,7 @@ index 0000000000..39a862a36d
 +  if (src.indexOf('#version') < 0) src = '#version 450\n' + src;
 +  src = splitSamplers(src);
 +  src = fixUniformBools(src);
++  src = fixSwitches(src);
 +  // a lone index-0 output (dual-source declared but unused) isn't valid WGSL
 +  if (!/index\s*=\s*1\b/.test(src)) src = src.replace(/,\s*index\s*=\s*0\b/g, '');
 +  src = replaceCalls(src, 'isnan', function(a) { return '((' + a + ') != (' + a + '))'; });
@@ -9353,7 +9455,8 @@ index 0000000000..39a862a36d
 +    'var naga = null, stats = { shaderFails: 0 }, W = {};',
 +    'function err() { console.error.apply(console, ["[wgpu xlat]"].concat([].slice.call(arguments))); }',
 +    'var TEXFN = ' + TEXFN.toString() + ';',
-+    texType.toString(), splitSamplers.toString(), fixUniformBools.toString(), replaceCalls.toString(), translate.toString(),
++    texType.toString(), splitSamplers.toString(), fixUniformBools.toString(), replaceCalls.toString(),
++    matchBrace.toString(), switchReturnsToAssign.toString(), fixSwitches.toString(), translate.toString(),
 +    'self.onmessage = function(e) {',
 +    '  var d = e.data;',
 +    '  if (d.init) {',
@@ -9425,7 +9528,7 @@ index 0000000000..39a862a36d
 +  return put(S);
 +};
 +W.shaderDestroy = function(id) { drop(id); };
-+W._toWgsl = toWgsl; W._initNaga = initNaga;
++W._toWgsl = toWgsl; W._initNaga = initNaga; W._fixSwitches = fixSwitches;
 +// Debugging: list textures / show one in a visible canvas.
 +W._read = function(id) {
 +  var o = O[id]; if (!o) return Promise.resolve(null);
@@ -9564,9 +9667,11 @@ index 0000000000..39a862a36d
 +  var rec = { pl: null, L: null, usage: usage, fbfetch: false, depthWrite: false };
 +  var shaders = F ? [V, F] : [V];
 +  var pending = shaders.filter(function(S) { return !S.mod && !S.failed; });
-+  // Game (GX) pipelines are created asynchronously; their draws are skipped
-+  // until ready (Dolphin's skip-drawing mode). Utility/uber stay synchronous.
-+  var async = usage === 0 && !!dev.createRenderPipelineAsync && !globalThis.DOLPHIN_WEBGPU_SYNC_PIPELINES;
++  // Game (GX) and ubershader pipelines are created asynchronously (their
++  // shaders translated in the worker). The C++ side asks pipelineReady():
++  // while a specialized pipeline isn't ready it draws with the ubershader one,
++  // and skips the draw while neither is. Utility pipelines stay synchronous.
++  var async = usage !== 2 && !!dev.createRenderPipelineAsync && !globalThis.DOLPHIN_WEBGPU_SYNC_PIPELINES;
 +  if (async) {
 +    var id = put(rec), left = pending.length;
 +    stats.asyncPending = (stats.asyncPending || 0) + 1;
@@ -9580,6 +9685,7 @@ index 0000000000..39a862a36d
 +  if (!buildPipeline(rec, V, F, VF, raster, depth, blend, fbst, false)) return 0;
 +  return put(rec);
 +};
++W.pipelineReady = function(id) { var p = O[id]; return p && p.pl ? 1 : 0; };
 +W.pipelineDestroy = function(id) { if (curPipe === id) { curPipe = 0; dPipe = true; } drop(id); };
 +W.setPipeline = function(id) { if (curPipe !== id) { curPipe = id; dPipe = true; } };
 +
@@ -11078,7 +11184,7 @@ index 0000000..0a5885e
 +  std::unique_ptr<VertexLoaderBase> m_fallback;  // used from any other thread
 +};
 diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
-index 2d5e28b..66c16d0 100644
+index 2d5e28b1f2..952af022d9 100644
 --- a/Source/Core/VideoCommon/VertexManagerBase.cpp
 +++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
 @@ -3,6 +3,12 @@
@@ -11120,6 +11226,41 @@ index 2d5e28b..66c16d0 100644
  
    if (m_draw_counter == 0)
    {
+@@ -911,6 +936,12 @@ void VertexManagerBase::UpdatePipelineObject()
+     // Exclusive ubershader mode, always use ubershaders.
+     m_current_pipeline_object =
+         g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
++    if (m_current_pipeline_object && !m_current_pipeline_object->IsReady())
++    {
++      // Still being created (asynchronous backend): skip, try again next draw.
++      m_current_pipeline_object = nullptr;
++      m_pipeline_config_changed = true;
++    }
+   }
+   break;
+ 
+@@ -919,7 +950,7 @@ void VertexManagerBase::UpdatePipelineObject()
+   {
+     // Can we background compile shaders? If so, get the pipeline asynchronously.
+     auto res = g_shader_cache->GetPipelineForUidAsync(m_current_pipeline_config);
+-    if (res)
++    if (res && (!*res || (*res)->IsReady()))
+     {
+       // Specialized shaders are ready, prefer these.
+       m_current_pipeline_object = *res;
+@@ -931,6 +962,12 @@ void VertexManagerBase::UpdatePipelineObject()
+       // Specialized shaders not ready, use the ubershaders.
+       m_current_pipeline_object =
+           g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
++      // An asynchronous backend may still be creating either pipeline: draw
++      // with the ubershader once it's ready, else skip; look again next draw
++      // (the specialized pipeline takes over as soon as it's ready).
++      m_pipeline_config_changed = true;
++      if (m_current_pipeline_object && !m_current_pipeline_object->IsReady())
++        m_current_pipeline_object = nullptr;
+     }
+     else
+     {
 diff --git a/Source/Core/VideoCommon/VertexShaderGen.cpp b/Source/Core/VideoCommon/VertexShaderGen.cpp
 index ac09506..114a6de 100644
 --- a/Source/Core/VideoCommon/VertexShaderGen.cpp
@@ -11229,3 +11370,19 @@ index e160154..c636be4 100644
    bool bSupportsMultithreading = false;
    bool bSupportsGPUTextureDecoding = false;
    bool bSupportsST3CTextures = false;
+diff --git a/Source/Core/VideoCommon/AbstractPipeline.h b/Source/Core/VideoCommon/AbstractPipeline.h
+index 55a3b9fc41..ddf758928d 100644
+--- a/Source/Core/VideoCommon/AbstractPipeline.h
++++ b/Source/Core/VideoCommon/AbstractPipeline.h
+@@ -78,6 +78,11 @@ public:
+   explicit AbstractPipeline(const AbstractPipelineConfig& config) : m_config(config) {}
+   virtual ~AbstractPipeline() = default;
+ 
++  // Whether the backend can draw with it yet. Backends that create pipelines
++  // asynchronously (WebGPU) return false until it's done; the vertex manager
++  // then uses the ubershader pipeline (or skips the draw) meanwhile.
++  virtual bool IsReady() const { return true; }
++
+   AbstractPipelineConfig m_config;
+ 
+   // "Cache data" can be used to assist a driver with creating pipelines by using previously

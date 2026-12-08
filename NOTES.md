@@ -842,3 +842,36 @@ this pass is about the CPU thread.
   the CPU thread to yield or a different hand-off); the main thread's busy
   wait (browsers don't let the main thread block; GPU worker mode is the way
   to a sleeping wait).
+
+## Ubershaders on WebGPU (hybrid by default)
+`globalThis.DOLPHIN_UBERSHADERS`: 1 (default with WebGPU) = hybrid
+(AsynchronousUberShaders: ubershader until the specialized pipeline is ready),
+2 = ubershaders only, 0 = the core option's mode. Set on the current config
+layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
+- The backend reports no background compiling, so Dolphin's "async" compiles
+  run synchronously and the specialized pipeline object exists at once, while
+  the runtime is still creating it (createRenderPipelineAsync, shaders
+  translated in the worker). So `AbstractPipeline::IsReady()` (default true)
+  was added; WGPU::Pipeline asks the runtime (`W.pipelineReady`) until it's
+  ready, then caches it. VertexManagerBase::UpdatePipelineObject uses the
+  specialized pipeline only when ready, else the ubershader one if ready, else
+  skips the draw, and re-checks on the next draw while on the fallback.
+  Ubershader (GXUber) pipelines are now created asynchronously too; only
+  utility pipelines stay synchronous.
+- naga's GLSL front end treats a `case` that returns as falling through (even
+  with a `break` after it; WGSL has no fall-through) and rejects a non-void
+  function that ends in a switch. `fixSwitches` rewrites Dolphin's pattern
+  (function ending in a switch whose cases return) into
+  `T _sw_r = T(0); switch ... { case X: _sw_r = ...; break; } return _sw_r;`.
+  All ubershaders of the menu FIFO translate (5 dumped ones: 24-60 KB WGSL).
+  The translator hash changes, so cached WGSL from older builds is dropped.
+- Menu FIFO (headless): 67 shaders, 0 failures, no skipped draws (330 before:
+  draws whose specialized pipeline wasn't ready). Final frame with ubershaders
+  only vs specialized only: visually the same; 5.85% of pixels differ by >2
+  (max 41), in the cloud texture (faint) and the highlighted menu button.
+  Specialized-only runs are identical to each other. In hybrid mode the
+  ubershader only draws an effect until its specialized pipeline is ready.
+- Fallback idea if ubershaders don't pan out (not done): store each game's
+  shader UID list in the arcade's cloud storage; the first player deposits
+  it, later players precompile from it (Dolphin's "compile shaders before
+  starting" with a progress bar).
