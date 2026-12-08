@@ -789,3 +789,56 @@ remaining Interpreter fallbacks (~0.6% of time, mostly mtmsr).
   binaryen 115 (emsdk downloads blocked), zlib port from a git clone of v1.2.13,
   bzip2 submodule from github.com/libarchive/bzip2; linked with
   DOLPHIN_EXTRA_LDFLAGS=--profiling-funcs.
+
+## CPU-thread pass (2026-12-07, after the WebGPU traces)
+Traces of Wind Waker and Mario Superstar Baseball (dual core, new WebGPU build)
+showed both CPU-thread bound: CPU thread 91-95% busy (85% compiled code), the
+main thread 50-74% waiting for it, WebGPU work 5-8% of the main thread. So
+this pass is about the CPU thread.
+- **Quantized psq_l/psq_st inline** (`DOLPHIN_WASM_JIT_PSQ_QUANT=0` off): GQR
+  types 4-7 (u8, u16, s8, s16) used to fall back to the Interpreter (~5% of the
+  CPU thread in baseball: psq_lu/psq_stu + Helper_Quantize/Dequantize). Type and
+  scale are read from the GQR at run time (float keeps its path; reserved types
+  1-3 and NaN stores go to the Interpreter). Loads: int -> f64 * 2^-scale (exact,
+  equal to the Interpreter's float math); stores: float(ps) * 2^scale in f32,
+  clamped (f32.min/max), truncated. Quantized gather-pipe stores inline too.
+  `test-content/psqtest`: every form (d/u/x/ux, W=0/1) with GQR1-7 re-randomized
+  each pass; checksum `f6cd 5bc8` with JIT off and on. Microbenchmark (kernel
+  200x per counter update): 344 vs 177 iterations/s, quant on vs off. Each psq
+  grows by ~1.1 KB of wasm.
+  Built like fpbench: `clang --target=powerpc-unknown-eabi -mcpu=750 -O2
+  -ffreestanding -nostdlib -fno-builtin`, `ld.lld -T link.ld`, `elf2dol.py`;
+  `gen.py` writes q_kernel.S (hand-encoded psq instructions).
+- **Fix (old bug):** Emitter::TranslateGeneric's "not BAT-mapped" exit branched
+  one level too far (past the Interpreter fallback): loads/stores to page-table
+  mapped addresses were silently skipped. Only games using the MMU's page
+  tables hit it.
+- **Frame pipelining** (dual core without GPU worker; opt-in,
+  `DOLPHIN_PIPELINE_FRAMES=1`): retro_run steps the CPU one frame and returns
+  when it's parked, so the CPU thread idles until the next animation frame (its
+  5-9% "waiting"). With pipelining, when a frame took longer than 17.5 ms
+  (behind), the next frame is released before retro_run returns; the next call
+  services its GPU work. Save states, serialize-size and unload first finish a
+  frame in flight (`LibretroFinishFrameInFlight`, C linkage). One frame of input
+  latency while behind. Off by default: on the 2-core build VM fpbench in dual
+  core ran slower with it (~3.3k vs ~5.8k it/s; the CPU thread then competes
+  with the browser's software renderer during the hand-off). Untested on real
+  many-core machines.
+- **WebGPU uniform dedupe** (`DOLPHIN_WEBGPU_UBO_DEDUPE=0` off): a GX constants
+  block identical to its last upload keeps its ring offset (memcmp). Forgotten
+  when the uniform ring wraps.
+- **Dispatcher counters:** `EJS_emulator.Module._dolphin_jit_stats()` prints and
+  resets slices, dispatches (per slice), dispatches into compiled code,
+  interpreted blocks, new blocks. `CachedInterpreter::Run` self time was
+  5.5-8.5% in the traces with interpreted blocks ~0; psqtest (dual core) shows
+  1.0 dispatch per slice, i.e. chaining works and the dispatcher only runs at
+  slice ends. Worth checking in real games. (The per-exit "last target" cache
+  was not done: chaining already looks blocks up inline and tail-calls; the
+  cache would save ~3 loads per exit, and reused function-table slots make it
+  risky.)
+- **`DOLPHIN_CPU_CLOCK = <percent>`:** Dolphin's emulated CPU clock override.
+- Not done: background block compilation (the CPU thread never returns to its
+  event loop, so an async WebAssembly.compile can't be picked up; would need
+  the CPU thread to yield or a different hand-off); the main thread's busy
+  wait (browsers don't let the main thread block; GPU worker mode is the way
+  to a sleeping wait).

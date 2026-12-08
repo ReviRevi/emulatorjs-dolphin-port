@@ -887,21 +887,24 @@ index e162b6e..ed02952 100644
  #ifdef USE_RETRO_ACHIEVEMENTS
    AchievementManager::GetInstance().FilterApprovedPatches(s_on_frame, sconfig.GetGameID(),
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-index 3ec24a3..d43f1b1 100644
+index 3ec24a3016..febbc49183 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-@@ -2,6 +2,10 @@
+@@ -2,6 +2,13 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  
  #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 +#ifdef __EMSCRIPTEN__
 +#include "Common/GL/GLUtil.h"
 +#endif
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
 +#include <algorithm>
  
  #include <span>
  #include <sstream>
-@@ -39,6 +43,19 @@ void CachedInterpreter::Init()
+@@ -39,6 +46,19 @@ void CachedInterpreter::Init()
    ResetFreeMemoryRanges();
  
    jo.enableBlocklink = false;
@@ -921,7 +924,37 @@ index 3ec24a3..d43f1b1 100644
  
    m_block_cache.Init();
  
-@@ -61,6 +78,30 @@ void CachedInterpreter::ExecuteOneBlock()
+@@ -52,15 +72,62 @@ void CachedInterpreter::Shutdown()
+   m_block_cache.Shutdown();
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// Dispatcher counters, for telling why compiled code returns to the C++ loop:
++//   EJS_emulator.Module._dolphin_jit_stats() prints and resets them.
++static u64 s_stat_slices, s_stat_dispatches, s_stat_compiled, s_stat_interpreted, s_stat_misses;
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_jit_stats()
++{
++  EM_ASM({ console.log('[jit] slices ' + $0 + ', dispatches ' + $1 + ' (' + ($1 / Math.max(1, $0)).toFixed(1) +
++                       ' per slice), into compiled code ' + $2 + ', interpreted blocks ' + $3 +
++                       ', new blocks ' + $4); },
++         double(s_stat_slices), double(s_stat_dispatches), double(s_stat_compiled),
++         double(s_stat_interpreted), double(s_stat_misses));
++  s_stat_slices = s_stat_dispatches = s_stat_compiled = s_stat_interpreted = s_stat_misses = 0;
++}
++#endif
++
+ void CachedInterpreter::ExecuteOneBlock()
+ {
++#ifdef __EMSCRIPTEN__
++  s_stat_dispatches++;
++#endif
+   const u8* normal_entry = m_block_cache.Dispatch();
+   if (!normal_entry)
+   {
++#ifdef __EMSCRIPTEN__
++    s_stat_misses++;
++#endif
+     Jit(m_ppc_state.pc);
      return;
    }
  
@@ -934,6 +967,7 @@ index 3ec24a3..d43f1b1 100644
 +      CompileWasm(entry);
 +    if (entry.fn != 0)
 +    {
++      s_stat_compiled++;
 +      // A table index is a function pointer in WebAssembly. A compiled block
 +      // returns the next compiled block when it can (block chaining), and 0
 +      // when the dispatcher has to take over (downcount ran out, the next
@@ -947,12 +981,23 @@ index 3ec24a3..d43f1b1 100644
 +    }
 +    normal_entry += sizeof(AnyCallback) + sizeof(WasmEntryOperands);
 +  }
++  s_stat_interpreted++;
 +#endif
 +
    auto& ppc_state = m_ppc_state;
    while (true)
    {
-@@ -132,6 +173,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+@@ -97,6 +164,9 @@ void CachedInterpreter::Run()
+     // Start new timing slice
+     // NOTE: Exceptions may change PC
+     core_timing.Advance();
++#ifdef __EMSCRIPTEN__
++    s_stat_slices++;
++#endif
+ 
+     do
+     {
+@@ -132,6 +202,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
    return 0;
  }
  
@@ -971,7 +1016,7 @@ index 3ec24a3..d43f1b1 100644
  template <bool write_pc>
  s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
                                   const InterpretOperands& operands)
-@@ -354,6 +407,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -354,6 +436,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
    auto& cpu = m_system.GetCPU();
    auto& breakpoints = power_pc.GetBreakPoints();
  
@@ -982,7 +1027,7 @@ index 3ec24a3..d43f1b1 100644
    if (IsProfilingEnabled())
      Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
  
-@@ -409,7 +466,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -409,7 +495,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
        if (op.branchIsIdleLoop)
          Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
        if (op.canEndBlock)
@@ -1135,10 +1180,10 @@ index 3b4c4a0..382db62 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000..221d33f
+index 0000000000..7421e262b9
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3507 @@
+@@ -0,0 +1,3726 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2010,7 +2055,7 @@ index 0000000..221d33f
 +      c.I32Const(PowerPC::BAT_MAPPED_BIT);
 +      c.I32And();
 +      c.I32Eqz();
-+      c.BrIf(depth + 1);  // not BAT-mapped: page tables, take the slow path
++      c.BrIf(depth);  // not BAT-mapped: page tables, take the slow path
 +      c.LocalGet(L_E);
 +      c.I32ConstU(PowerPC::BAT_RESULT_MASK);
 +      c.I32And();
@@ -2262,6 +2307,37 @@ index 0000000..221d33f
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_inline_checkfpu = true;
++// DOLPHIN_WASM_JIT_PSQ_QUANT=0: psq_l/psq_st with integer GQR types go to the Interpreter.
++EM_JS(int, dolphin_wasm_jit_psq_quant, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_PSQ_QUANT;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_psq_quant = true;
++
++// Tables for inline quantized psq_l/psq_st (Interpreter_LoadStorePaired.cpp):
++// scale factors are powers of two, so the products are exact and match the
++// Interpreter's float math bit for bit.
++static const double s_psq_dequant[64] = {
++#define D(i) (i < 32 ? 1.0 / double(1ULL << i) : double(1ULL << (64 - i)))
++    D(0),  D(1),  D(2),  D(3),  D(4),  D(5),  D(6),  D(7),  D(8),  D(9),  D(10), D(11), D(12),
++    D(13), D(14), D(15), D(16), D(17), D(18), D(19), D(20), D(21), D(22), D(23), D(24), D(25),
++    D(26), D(27), D(28), D(29), D(30), D(31), D(32), D(33), D(34), D(35), D(36), D(37), D(38),
++    D(39), D(40), D(41), D(42), D(43), D(44), D(45), D(46), D(47), D(48), D(49), D(50), D(51),
++    D(52), D(53), D(54), D(55), D(56), D(57), D(58), D(59), D(60), D(61), D(62), D(63)
++#undef D
++};
++static const float s_psq_quant_scale[64] = {
++#define Q(i) (i < 32 ? float(1ULL << i) : float(1.0 / double(1ULL << (64 - i))))
++    Q(0),  Q(1),  Q(2),  Q(3),  Q(4),  Q(5),  Q(6),  Q(7),  Q(8),  Q(9),  Q(10), Q(11), Q(12),
++    Q(13), Q(14), Q(15), Q(16), Q(17), Q(18), Q(19), Q(20), Q(21), Q(22), Q(23), Q(24), Q(25),
++    Q(26), Q(27), Q(28), Q(29), Q(30), Q(31), Q(32), Q(33), Q(34), Q(35), Q(36), Q(37), Q(38),
++    Q(39), Q(40), Q(41), Q(42), Q(43), Q(44), Q(45), Q(46), Q(47), Q(48), Q(49), Q(50), Q(51),
++    Q(52), Q(53), Q(54), Q(55), Q(56), Q(57), Q(58), Q(59), Q(60), Q(61), Q(62), Q(63)
++#undef Q
++};
++// Clamp range per type, indexed by (type & 3): u8, u16, s8, s16 (types 4..7).
++static const float s_psq_min[4] = {0.0f, 0.0f, -128.0f, -32768.0f};
++static const float s_psq_max[4] = {255.0f, 65535.0f, 127.0f, 32767.0f};
 +
 +// Whether an instruction can write an FPR (always frD) when the Interpreter
 +// runs it.
@@ -2416,21 +2492,208 @@ index 0000000..221d33f
 +    c.LocalSet(L_EA);
 +    if (kind == Mem::PSQ_L || kind == Mem::PSQ_ST)
 +    {
-+      // HID2.LSQE must be set, and the GQR type must be float
++      // HID2.LSQE must be set
 +      e.PushSPR(SPR_HID2);
 +      c.I32ConstU(0x80000000);
 +      c.I32And();
 +      c.I32Eqz();
 +      c.BrIf(0);
-+      e.PushSPR(SPR_GQR0 + gqr);
-+      if (kind == Mem::PSQ_L)
++      const bool load = kind == Mem::PSQ_L;
++      // GQR: st_type 0-2, st_scale 8-13, ld_type 16-18, ld_scale 24-29
++      auto push_type = [&] {
++        e.PushSPR(SPR_GQR0 + gqr);
++        if (load)
++        {
++          c.I32Const(16);
++          c.I32ShrU();
++        }
++        c.I32Const(7);
++        c.I32And();
++      };
++      if (!s_psq_quant)
 +      {
-+        c.I32Const(16);
-+        c.I32ShrU();
++        push_type();  // float only
++        c.BrIf(0);
 +      }
-+      c.I32Const(7);
-+      c.I32And();
-+      c.BrIf(0);
++      else
++      {
++        // Integer types (4 u8, 5 u16, 6 s8, 7 s16) inline, like the
++        // Interpreter's Helper_Dequantize / Helper_Quantize; types 1-3 are
++        // reserved (Interpreter). The type and scale are read at run time.
++        c.Block();  // $float
++        push_type();
++        c.I32Eqz();
++        c.BrIf(0);  // float: the path below this block
++        push_type();
++        c.I32Const(4);
++        c.I32LtU();
++        c.BrIf(1);  // $slow
++        // pushes &table[scale] for an element size of 1 << log2
++        auto push_scale_addr = [&](const void* table, u32 log2) {
++          e.PushSPR(SPR_GQR0 + gqr);
++          c.I32Const(load ? 24 : 8);
++          c.I32ShrU();
++          c.I32Const(63);
++          c.I32And();
++          c.I32Const(static_cast<s32>(log2));
++          c.I32Shl();
++          c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(table)));
++          c.I32Add();
++        };
++        if (load)
++        {
++          // element at L_HOST + off (big-endian), (un)signed by type, times
++          // 2^-scale, into `dst` as double bits
++          auto dequant = [&](u32 bytes, u32 off, u32 dst) {
++            c.LocalGet(L_HOST);
++            c.I32Load8U(off);
++            if (bytes == 2)
++            {
++              c.I32Const(8);
++              c.I32Shl();
++              c.LocalGet(L_HOST);
++              c.I32Load8U(off + 1);
++              c.I32Or();
++            }
++            c.LocalTee(L_T);
++            bytes == 2 ? c.I32Extend16S() : c.I32Extend8S();
++            c.LocalGet(L_T);
++            push_type();
++            c.I32Const(2);
++            c.I32And();
++            c.Select();  // signed types: the sign-extended value
++            c.F64ConvertI32S();
++            push_scale_addr(s_psq_dequant, 3);
++            c.F64Load();
++            c.F64Mul();
++            c.I64ReinterpretF64();
++            c.LocalSet(dst);
++          };
++          push_type();
++          c.I32Const(1);
++          c.I32And();
++          c.If();  // 16-bit elements
++          e.Translate(w ? 2 : 4, false, 2);
++          dequant(2, 0, L_X);
++          if (!w)
++            dequant(2, 2, L_X2);
++          c.Else();  // 8-bit
++          e.Translate(w ? 1 : 2, false, 2);
++          dequant(1, 0, L_X);
++          if (!w)
++            dequant(1, 1, L_X2);
++          c.End();
++          if (w)
++          {
++            c.I64Const(0x3FF0000000000000LL);  // 1.0
++            c.LocalSet(L_X2);
++          }
++          e.StorePSBitsFromLocal(fd, 0, L_X);
++          e.StorePSBitsFromLocal(fd, 1, L_X2);
++        }
++        else
++        {
++          // ScaleAndClamp: float(ps) * 2^scale (f32), clamped to the type's
++          // range, truncated. NaN goes to the Interpreter.
++          auto quant = [&](u32 half, u32 dst) {
++            e.PushPS(fd, half);
++            c.F32DemoteF64();
++            push_scale_addr(s_psq_quant_scale, 2);
++            c.F32Load();
++            c.F32Mul();
++            c.I32ReinterpretF32();
++            c.LocalTee(L_T);
++            c.I32ConstU(0x7fffffff);
++            c.I32And();
++            c.I32ConstU(0x7f800000);
++            c.I32GtU();
++            c.BrIf(1);  // NaN: $slow
++            c.LocalGet(L_T);
++            c.F32ReinterpretI32();
++            push_type();
++            c.I32Const(3);
++            c.I32And();
++            c.I32Const(2);
++            c.I32Shl();
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(s_psq_max)));
++            c.I32Add();
++            c.F32Load();
++            c.F32Min();
++            push_type();
++            c.I32Const(3);
++            c.I32And();
++            c.I32Const(2);
++            c.I32Shl();
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(s_psq_min)));
++            c.I32Add();
++            c.F32Load();
++            c.F32Max();
++            c.I32TruncF32S();
++            c.LocalSet(dst);
++          };
++          quant(0, L_V);
++          if (!w)
++            quant(1, L_V2);
++          auto storeq = [&](u32 bytes) {
++            if (bytes == 1)
++            {
++              c.LocalGet(L_HOST);
++              c.LocalGet(L_V);
++              c.I32Store8();
++              if (!w)
++              {
++                c.LocalGet(L_HOST);
++                c.LocalGet(L_V2);
++                c.I32Store8(1);
++              }
++            }
++            else
++            {
++              for (u32 k = 0; k < (w ? 1u : 2u); k++)
++              {
++                const u32 v = k ? L_V2 : L_V;
++                c.LocalGet(L_HOST);
++                c.LocalGet(v);
++                c.I32Const(8);
++                c.I32ShrU();
++                c.I32Store8(2 * k);
++                c.LocalGet(L_HOST);
++                c.LocalGet(v);
++                c.I32Store8(2 * k + 1);
++              }
++            }
++          };
++          for (u32 bytes = 2; bytes >= 1; bytes--)
++          {
++            if (bytes == 2)
++            {
++              push_type();
++              c.I32Const(1);
++              c.I32And();
++              c.If();  // 16-bit elements
++            }
++            else
++            {
++              c.Else();  // 8-bit
++            }
++            const u32 total = w ? bytes : 2 * bytes;
++            if (!update)
++            {
++              // gather pipe: If -> type If -> $float -> $slow -> $done
++              e.GatherPipeBegin();
++              storeq(bytes);
++              e.GatherPipeEnd(total, 4);
++            }
++            e.Translate(total, true, 2);
++            storeq(bytes);
++          }
++          c.End();
++        }
++        if (update)
++          e.SetGPRFromLocal(inst.RA, L_EA);
++        c.Br(2);  // $done
++        c.End();  // $float
++      }
 +    }
 +    else
 +    {
@@ -3977,6 +4240,7 @@ index 0000000..221d33f
 +  s_fpr_cache = dolphin_wasm_jit_fprcache() != 0;
 +  s_fpr_defer = dolphin_wasm_jit_fpr_defer() != 0;
 +  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
++  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -4678,10 +4942,10 @@ index 6653297..8815b4e 100644
  #undef LOOKUP_KV
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
 new file mode 100644
-index 0000000..0e82da2
+index 0000000000..4343f82ad5
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,345 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4900,6 +5164,11 @@ index 0000000..0e82da2
 +  void I32Extend16S() { Byte(0xc1); }
 +  void F32ConvertI32S() { Byte(0xb2); }
 +  void F32Mul() { Byte(0x94); }
++  void F32Ne() { Byte(0x5c); }
++  void F32Min() { Byte(0x96); }
++  void F32Max() { Byte(0x97); }
++  void I32TruncF32S() { Byte(0xa8); }
++  void F64ConvertI32S() { Byte(0xb7); }
 +  void F32Const(float v)
 +  {
 +    Byte(0x43);
@@ -5220,7 +5489,7 @@ index 4aa4f14..bbb9eaf 100644
  unsigned int GetRetroSampleRate();
  unsigned int GetActiveSampleRate();
 diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
-index 6cee24f..67dc28e 100644
+index 6cee24f86a..8309bdc325 100644
 --- a/Source/Core/DolphinLibretro/Boot.cpp
 +++ b/Source/Core/DolphinLibretro/Boot.cpp
 @@ -1,3 +1,4 @@
@@ -5257,6 +5526,22 @@ index 6cee24f..67dc28e 100644
  
    // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
    Config::SetBase(Config::MAIN_SYNC_GPU,
+@@ -872,9 +884,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
+   return retro_load_game(gc_slot);
+ }
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" void LibretroFinishFrameInFlight();  // Main.cpp (C linkage there)
++#endif
+ void retro_unload_game(void)
+ {
+   auto& system = Core::System::GetInstance();
++#ifdef __EMSCRIPTEN__
++  LibretroFinishFrameInFlight();
++#endif
+ 
+   if (Core::IsRunning(system))
+   {
 diff --git a/Source/Core/DolphinLibretro/CMakeLists.txt b/Source/Core/DolphinLibretro/CMakeLists.txt
 index 159e6a6..361c500 100644
 --- a/Source/Core/DolphinLibretro/CMakeLists.txt
@@ -5274,7 +5559,7 @@ index 159e6a6..361c500 100644
    Boot.cpp
    Host.cpp
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667..dcf6306 100644
+index 97ba667a1e..6cd4a928fa 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,12 @@
@@ -5313,11 +5598,42 @@ index 97ba667..dcf6306 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +258,96 @@ void retro_reset(void)
+@@ -242,8 +258,136 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
 +#ifdef __EMSCRIPTEN__
++// Frame pipelining (dual core, no GPU worker). retro_run releases the CPU
++// thread for one frame and returns once it has parked at the frame's end; the
++// CPU thread then sat idle until the browser's next animation frame (5-9% of
++// its time in traces). When emulation is behind (a frame takes longer than a
++// display refresh), the next frame is released just before retro_run returns,
++// so the CPU emulates frame N+1 while the browser presents frame N; the next
++// retro_run services its GPU work. At full speed nothing changes (no added
++// input latency). Opt-in, globalThis.DOLPHIN_PIPELINE_FRAMES = 1: on a 2-core
++// test VM it was slower (the CPU thread then competes with the browser's own
++// work during the hand-off); untested on real many-core machines.
++static bool s_frame_in_flight = false;
++static double s_frame_kick_ms = 0;
++static bool PipelineFramesEnabled()
++{
++  static const int v = WebGLDebugFlag("DOLPHIN_PIPELINE_FRAMES", 0);
++  return v != 0;
++}
++// Ends a pipelined frame the CPU thread is still running (before save states,
++// unloading, ...), so those see the CPU parked at a frame boundary as before.
++extern "C" void LibretroFinishFrameInFlight()
++{
++  if (!s_frame_in_flight)
++    return;
++  s_frame_in_flight = false;
++  Core::System& system = Core::System::GetInstance();
++  system.GetFifo().SetGpuLoopDeadline(500);
++  system.GetFifo().RunGpuLoop();
++  system.GetFifo().SetGpuLoopDeadline(0);
++  system.GetFifo().RunGpuLoopUntilCPUIdle(50);
++}
++
 +// GPU command recording for debugging rendering problems:
 +// globalThis.DOLPHIN_FIFO_RECORD = <frames> records that many frames into a
 +// Dolphin FIFO log (.dff) and downloads it.
@@ -5339,7 +5655,7 @@ index 97ba667..dcf6306 100644
 +});
 +extern "C" void LibretroGLReacquireState();
 +
-+// Speed over two per-game accuracy settings (Dolphin's game INIs turn them on,
++// Speed over per-game accuracy settings (Dolphin's game INIs turn some on,
 +// e.g. The Wind Waker): set on the "current run" layer, above the game's.
 +//   DOLPHIN_EFB_TO_TEXTURE = 1: keep EFB copies on the GPU only (no copy to
 +//     emulated RAM; WW's Picto Box can crash).
@@ -5360,6 +5676,15 @@ index 97ba667..dcf6306 100644
 +  {
 +    Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
 +    printf("[dolphin] CPU EFB access off (DOLPHIN_EFB_ACCESS)\n");
++  }
++  // DOLPHIN_CPU_CLOCK = <percent>: Dolphin's emulated CPU clock override
++  // (e.g. 80). Less emulated CPU work per frame; games that need the full
++  // clock slow down internally instead.
++  if (const int pct = WebGLDebugFlag("DOLPHIN_CPU_CLOCK", 100); pct > 0 && pct != 100)
++  {
++    Config::SetCurrent(Config::MAIN_OVERCLOCK, pct / 100.0f);
++    Config::SetCurrent(Config::MAIN_OVERCLOCK_ENABLE, true);
++    printf("[dolphin] emulated CPU clock %d%% (DOLPHIN_CPU_CLOCK)\n", pct);
 +  }
 +  printf("[dolphin] game %s: EFB copies to RAM %s, CPU EFB access %s\n",
 +         SConfig::GetInstance().GetGameID().c_str(),
@@ -5410,7 +5735,7 @@ index 97ba667..dcf6306 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,10 +645,49 @@ void retro_run(void)
+@@ -541,10 +685,67 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -5440,14 +5765,21 @@ index 97ba667..dcf6306 100644
 +#endif
    if (system.IsDualCoreMode())
    {
-     Core::DoFrameStep(system);
 +#ifdef __EMSCRIPTEN__
++    // A pipelined frame is already running (released by the previous call).
++    if (!s_frame_in_flight)
++    {
++      s_frame_kick_ms = emscripten_get_now();
++      Core::DoFrameStep(system);
++    }
++    s_frame_in_flight = false;
 +    // Watchdog: never hold the browser's thread more than half a second.
 +    system.GetFifo().SetGpuLoopDeadline(500);
-     system.GetFifo().RunGpuLoop();
++    system.GetFifo().RunGpuLoop();
 +    system.GetFifo().SetGpuLoopDeadline(0);
 +#else
-+    system.GetFifo().RunGpuLoop();
+     Core::DoFrameStep(system);
+     system.GetFifo().RunGpuLoop();
 +#endif
 +#ifdef __EMSCRIPTEN__
 +    // The CPU thread signals the end of the frame (StopGpuLoop) just before it
@@ -5456,11 +5788,22 @@ index 97ba667..dcf6306 100644
 +    // anything that flushes the GPU from the main thread waits on work only the
 +    // main thread can run, and the page freezes.
 +    system.GetFifo().RunGpuLoopUntilCPUIdle(50);
++    // Behind: the frame took longer than a display refresh (60 Hz). Release
++    // the next one now (CPU parked at the frame boundary only).
++    const double now_ms = emscripten_get_now();
++    auto& cpu = system.GetCPU();
++    if (PipelineFramesEnabled() && now_ms - s_frame_kick_ms > 17.5 && cpu.IsStepping() &&
++        cpu.IsCPUThreadIdle())
++    {
++      s_frame_kick_ms = now_ms;
++      Core::DoFrameStep(system);
++      s_frame_in_flight = true;
++    }
 +#endif
    }
    else
    {
-@@ -552,32 +695,65 @@ void retro_run(void)
+@@ -552,32 +753,66 @@ void retro_run(void)
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -5484,6 +5827,7 @@ index 97ba667..dcf6306 100644
 +static void RunStateOp(Core::System& system, const std::function<void()>& op)
 +{
 +#ifdef __EMSCRIPTEN__
++  LibretroFinishFrameInFlight();
 +  LibretroGLReacquireState();  // the GPU may draw while we wait
 +#endif
 +  if (system.IsDualCoreMode())
@@ -5540,7 +5884,7 @@ index 97ba667..dcf6306 100644
    return size;
  }
  
-@@ -586,27 +762,10 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +821,10 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5571,7 +5915,7 @@ index 97ba667..dcf6306 100644
    return true;
  }
  
-@@ -615,27 +774,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +833,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -6662,10 +7006,10 @@ index 0000000..d0dff41
 +)
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
 new file mode 100644
-index 0000000000..40f20bb8e4
+index 0000000000..92b5ad422c
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
-@@ -0,0 +1,1510 @@
+@@ -0,0 +1,1547 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7914,6 +8258,28 @@ index 0000000000..40f20bb8e4
 +u8* s_ring[RING_COUNT] = {};
 +u32 s_ring_pos[RING_COUNT] = {};
 +
++// Last upload of each GX constants block (pixel, vertex, geometry): Dolphin
++// marks a block dirty on any register write, often with the same values, so a
++// block identical to its last upload just keeps its offset. Forgotten when the
++// uniform ring starts over (the old data gets overwritten).
++struct LastBlock
++{
++  std::vector<u8> data;
++  u32 offset = 0;
++  bool valid = false;
++};
++LastBlock s_last_block[3];
++void ForgetUniformBlocks()
++{
++  for (LastBlock& b : s_last_block)
++    b.valid = false;
++}
++bool UniformDedupe()
++{
++  static const bool on = WebGLDebugFlag("DOLPHIN_WEBGPU_UBO_DEDUPE", 1) != 0;
++  return on;
++}
++
 +void RingMark(int r, u32 lo, u32 hi)
 +{
 +  s_ring_dirty.lo[r] = std::min(s_ring_dirty.lo[r], lo);
@@ -7948,6 +8314,7 @@ index 0000000000..40f20bb8e4
 +    }
 +    s_ring_pos[r] = 0;
 +  }
++  ForgetUniformBlocks();
 +  s_ring_dirty = {{~0u, ~0u, ~0u}, {0, 0, 0}};
 +  wgpu_set_rings(&s_ring_dirty, s_ring[RING_VERTEX], RING_SIZE[RING_VERTEX], s_ring[RING_INDEX],
 +                 RING_SIZE[RING_INDEX], s_ring[RING_UNIFORM], RING_SIZE[RING_UNIFORM]);
@@ -8005,10 +8372,22 @@ index 0000000000..40f20bb8e4
 +
 +void VertexManager::UploadUniformBlock(int slot, const void* data, u32 size)
 +{
++  LastBlock* last = slot < 3 && UniformDedupe() ? &s_last_block[slot] : nullptr;
++  if (last && last->valid && last->data.size() == size && std::memcmp(last->data.data(), data, size) == 0)
++  {
++    wgpu_ubo(slot, last->offset);  // same data: point at the previous upload
++    return;
++  }
 +  const u32 off = UniformAlloc(size);
 +  std::memcpy(s_ring[RING_UNIFORM] + off, data, size);
 +  RingMark(RING_UNIFORM, off, off + Common::AlignUp(size, 4u));
 +  wgpu_ubo(slot, off);
++  if (last)
++  {
++    last->data.assign(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
++    last->offset = off;
++    last->valid = true;
++  }
 +}
 +
 +void VertexManager::UploadUniforms()
@@ -8027,6 +8406,7 @@ index 0000000000..40f20bb8e4
 +  {
 +    wgpu_flush();
 +    s_ring_pos[RING_UNIFORM] = 0;
++    ForgetUniformBlocks();
 +    psm.dirty = vsm.dirty = gsm.dirty = true;
 +  }
 +  static_assert(sizeof(psm.constants) <= UBO_BIND_SIZE && sizeof(vsm.constants) <= UBO_BIND_SIZE &&
@@ -8073,6 +8453,7 @@ index 0000000000..40f20bb8e4
 +  {
 +    wgpu_flush();
 +    s_ring_pos[RING_UNIFORM] = 0;
++    ForgetUniformBlocks();
 +  }
 +  UploadUniformBlock(3, uniforms, uniforms_size);
 +}
