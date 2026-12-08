@@ -1034,3 +1034,11 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   headless: a 32-pipeline wave (29 uber) went 0 -> 32 over ~20 s, 0 failed, 0
   skipped draws. The arcade page's stats overlay (backtick) shows it as a
   `shader` line.
+- Failed-shader capture: `EJS_emulator.Module.dolphinFailedShaders()` lists
+  shaders that didn't translate (stage, naga's error, GLSL; up to 64 distinct)
+  and `dolphinDownloadFailedShaders()` saves them as
+  dolphin-failed-shaders.json. The worker now returns naga's error message.
+  `failed` in dolphinShaderStats is shaders only; `pipelinesFailed` counts the
+  pipelines they break (the first readout added both). User report: Super
+  Paper Mario showed 64 failed, Paper Mario: TTYD 97 (both counts summed) —
+  to collect and fix next.

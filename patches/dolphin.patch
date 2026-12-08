@@ -7197,10 +7197,10 @@ index 0000000..d0dff41
 +)
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
 new file mode 100644
-index 0000000000..18b9272d6a
+index 0000000000..ce38194122
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPUBackend.cpp
-@@ -0,0 +1,1568 @@
+@@ -0,0 +1,1570 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7261,6 +7261,8 @@ index 0000000000..18b9272d6a
 +  // Background shader/pipeline compilation, for readouts and the console:
 +  //   EJS_emulator.Module.dolphinShaderStats()
 +  Module.dolphinShaderStats = function() { return Module.__wgpu && Module.__wgpu.shaderStats ? Module.__wgpu.shaderStats() : null; };
++  Module.dolphinFailedShaders = function() { return Module.__wgpu ? Module.__wgpu.failedShaders() : []; };
++  Module.dolphinDownloadFailedShaders = function() { return Module.__wgpu ? Module.__wgpu.downloadFailedShaders() : 0; };
 +  Module.__wgpu.kick();
 +});
 +EM_JS(int, wgpu_state_js, (), { return Module.__wgpu ? Module.__wgpu.state() : 0; });
@@ -9010,10 +9012,10 @@ index 0000000000..a61222af21
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPURuntime.js b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
 new file mode 100644
-index 0000000000..39ce9ca0e2
+index 0000000000..867cd31c0a
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1277 @@
 +// WebGPU backend runtime for Dolphin (browser side). Evaluated once with `env`:
 +//   env.heap()  -> current HEAPU8      env.gl() -> current WebGL context (RetroArch's)
 +//   env.GL      -> Emscripten GL object tables    env.str(ptr) -> UTF8ToString
@@ -9601,7 +9603,8 @@ index 0000000000..39ce9ca0e2
 +    return 'diagnostic(off, derivative_uniformity);\n' + naga.writeWgsl(m, info);
 +  } catch (e) {
 +    stats.shaderFails++;
-+    err('shader translation failed (' + stage + '):', String(e && e.message || e).slice(0, 2000));
++    translate.lastError = String(e && e.message || e).slice(0, 2000);
++    err('shader translation failed (' + stage + '):', translate.lastError);
 +    if (W.dumpFailed !== false && stats.shaderFails <= 5) console.log('[wgpu] failed GLSL:\n' + glsl);
 +    return null;
 +  } finally {
@@ -9644,8 +9647,9 @@ index 0000000000..39ce9ca0e2
 +    '    g.initSync({ module: d.wasm }); naga = g; return;',
 +    '  }',
 +    '  var out = null;',
-+    '  try { out = translate(d.glsl, d.stage); } catch (x) { out = null; }',
-+    '  self.postMessage({ id: d.id, wgsl: out });',
++    '  translate.lastError = null;',
++    '  try { out = translate(d.glsl, d.stage); } catch (x) { out = null; translate.lastError = String(x); }',
++    '  self.postMessage({ id: d.id, wgsl: out, error: out ? null : translate.lastError });',
 +    '};'].join('\n');
 +  try {
 +    xw = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
@@ -9653,7 +9657,7 @@ index 0000000000..39ce9ca0e2
 +      var j = xwJobs.get(e.data.id);
 +      if (!j) return;
 +      xwJobs.delete(e.data.id);
-+      j(e.data.wgsl);
++      j(e.data.wgsl, e.data.error);
 +    };
 +    xw.onerror = function(e) { xlatFail(e && e.message || 'error'); };
 +    xw.postMessage({ init: 1, glue: env.nagaGlue, wasm: nagaBytes() });
@@ -9677,9 +9681,35 @@ index 0000000000..39ce9ca0e2
 +  var w = S.waiters; S.waiters = null;
 +  if (w) w.forEach(function(f) { f(); });
 +}
++// Shaders that failed to translate (GLSL and naga's error), for bug reports:
++//   EJS_emulator.Module.dolphinFailedShaders()          the list
++//   EJS_emulator.Module.dolphinDownloadFailedShaders()  saves it as a .json file
++var failedShaders = [], failedSeen = new Set();
++function noteFailed(stage, glsl, why) {
++  if (!glsl || failedShaders.length >= 64) return;
++  var k = wkey(glsl, stage);
++  if (failedSeen.has(k)) return;
++  failedSeen.add(k);
++  failedShaders.push({ stage: stage, error: why || null, glsl: glsl });
++}
++W.failedShaders = function() { return failedShaders.slice(); };
++W.downloadFailedShaders = function() {
++  var a = document.createElement('a');
++  a.href = URL.createObjectURL(new Blob([JSON.stringify(failedShaders, null, 1)], { type: 'application/json' }));
++  a.download = 'dolphin-failed-shaders.json';
++  document.body.appendChild(a); a.click(); a.remove();
++  return failedShaders.length;
++};
 +// Pipelines that can't wait (utility, ubershader) translate a pending shader now.
 +function ensureShader(S) {
-+  if (!S.mod && !S.failed) { bump('shadersForcedSync'); finishShader(S, toWgsl(S.glsl, S.stage)); }
++  if (!S.mod && !S.failed) {
++    bump('shadersForcedSync');
++    var glsl = S.glsl;
++    translate.lastError = null;
++    var wgsl = toWgsl(glsl, S.stage);
++    if (!wgsl) noteFailed(S.stage, glsl, translate.lastError);
++    finishShader(S, wgsl);
++  }
 +  return !S.failed;
 +}
 +W.shaderCreate = function(stage, ptr) {
@@ -9691,19 +9721,20 @@ index 0000000000..39ce9ca0e2
 +    S.glsl = glsl; S.waiters = [];
 +    var jid = ++xwSeq;
 +    bump('shadersAsync');
-+    xwJobs.set(jid, function(wgsl) {
++    xwJobs.set(jid, function(wgsl, why) {
 +      if (S.mod || S.failed) return;  // already translated here meanwhile
-+      if (wgsl === undefined) wgsl = toWgsl(S.glsl, st);  // worker died: translate here
++      if (wgsl === undefined) { translate.lastError = null; wgsl = toWgsl(S.glsl, st); if (!wgsl) noteFailed(st, S.glsl, translate.lastError); }  // worker died: translate here
 +      else if (wgsl) wstore(key, wgsl);
-+      else { stats.shaderFails++; err('shader translation failed in the worker (' + st + ')'); }
++      else { stats.shaderFails++; noteFailed(st, S.glsl, why); err('shader translation failed in the worker (' + st + ')'); }
 +      try { finishShader(S, wgsl); } catch (e) { err('shader module creation failed', e); S.failed = true; }
 +    });
 +    xw.postMessage({ id: jid, glsl: glsl, stage: st });
 +    return put(S);
 +  }
++  translate.lastError = null;
 +  var wgsl = hit || toWgsl(glsl, st);
 +  if (hit) bump('cacheHits');
-+  if (!wgsl) return 0;
++  if (!wgsl) { noteFailed(st, glsl, translate.lastError); return 0; }
 +  finishShader(S, wgsl);
 +  return put(S);
 +};
@@ -9818,7 +9849,9 @@ index 0000000000..39ce9ca0e2
 +    translating: xwJobs.size,            // shaders in the GLSL -> WGSL worker
 +    uberPending: stats.uberPending | 0,  // ubershader pipelines among them
 +    waveDone: wave.done, waveTotal: wave.total,
-+    ready: stats.asyncReady | 0, failed: (stats.asyncFailed | 0) + (stats.shaderFails | 0),
++    ready: stats.asyncReady | 0,
++    failed: stats.shaderFails | 0,             // shaders that didn't translate
++    pipelinesFailed: stats.asyncFailed | 0,    // pipelines not built (mostly from those shaders)
 +    skippedDraws: stats.skipped | 0,     // draws with no ready pipeline (running total)
 +  };
 +};
