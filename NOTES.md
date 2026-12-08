@@ -982,6 +982,18 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   Checksums unchanged (fpbench, psqtest single/dual, transbench, transbench4k
   single/dual); save/load OK single and dual core.
 - A module stays alive while any of its blocks is; batches of 64 bound that.
+- **Fix (same day):** the first version wrote the table slots into wasm memory
+  from JS (`HEAPU32[...]`). On the CPU thread in dual core (a worker) that
+  write was lost, so batched blocks got fn = 0 with calls past the threshold:
+  marked compiled, never run compiled, never retried. User's Ordon trace: 22%
+  of the CPU thread in the Interpreter (was ~1%), 4493 compiled blocks in use
+  (was 6812), noticeably slower. Checksums still passed (the Interpreter is
+  correct) and the speed comparisons above ran single core, where the CPU is
+  the page thread and it worked. The slots now come back as return values
+  (`dolphin_wasm_jit_slot`), a slot of 0 marks the block never-compile.
+  jit_stats, dual and single core, psqtest / fpbench / transbench4k: every
+  dispatch into compiled code, 0 interpreted. The transbench4k numbers above
+  are single core, so they stand.
 
 ## Per-game controls (2026-12-07)
 - **Wiimote device "Automatic (per game)"** (`dolphin_wiimote_default_device`,
