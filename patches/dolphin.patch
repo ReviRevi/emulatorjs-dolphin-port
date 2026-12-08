@@ -5500,7 +5500,7 @@ index 159e6a6..361c500 100644
    Boot.cpp
    Host.cpp
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..011b7faa91 100644
+index 97ba667a1e..1c2aaa4a08 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,12 @@
@@ -5759,7 +5759,7 @@ index 97ba667a1e..011b7faa91 100644
    }
    else
    {
-@@ -552,32 +768,66 @@ void retro_run(void)
+@@ -552,32 +768,85 @@ void retro_run(void)
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -5813,6 +5813,23 @@ index 97ba667a1e..011b7faa91 100644
 +  Core::RunOnCPUThread(system, [&] { op(); }, true);
 +}
 +
++#ifdef __EMSCRIPTEN__
++// globalThis.DOLPHIN_STATE_TIMING = 1: log how long each save-state pass takes.
++static double StateTimerStart()
++{
++  static const int on = WebGLDebugFlag("DOLPHIN_STATE_TIMING", 0);
++  return on ? emscripten_get_now() : -1.0;
++}
++static void StateTimerEnd(double t0, const char* what, size_t size)
++{
++  if (t0 >= 0)
++    printf("[dolphin] state %s: %.1f ms, %zu bytes\n", what, emscripten_get_now() - t0, size);
++}
++#else
++static double StateTimerStart() { return -1.0; }
++static void StateTimerEnd(double, const char*, size_t) {}
++#endif
++
  size_t retro_serialize_size(void)
  {
    size_t size = 0;
@@ -5827,6 +5844,7 @@ index 97ba667a1e..011b7faa91 100644
 -    ar->SetPassthrough(true);
 -
 -  Core::RunOnCPUThread(Core::System::GetInstance(), [&] {
++  const double t0 = StateTimerStart();
 +  RunStateOp(system, [&] {
      PointerWrap p((u8**)&size, sizeof(size_t), PointerWrap::Mode::Measure);
 -    State::DoState(Core::System::GetInstance(), p);
@@ -5837,10 +5855,11 @@ index 97ba667a1e..011b7faa91 100644
 -
 +    State::DoState(system, p);
 +  });
++  StateTimerEnd(t0, "measure", size);
    return size;
  }
  
-@@ -586,27 +836,10 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +855,12 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5855,6 +5874,7 @@ index 97ba667a1e..011b7faa91 100644
 -    Core::DeclareAsCPUThread();
 -
 -  Core::RunOnCPUThread(Core::System::GetInstance(), [&] {
++  const double t0 = StateTimerStart();
 +  RunStateOp(system, [&] {
      PointerWrap p((u8**)&data, size, PointerWrap::Mode::Write);
 -    State::DoState(Core::System::GetInstance(), p);
@@ -5868,10 +5888,11 @@ index 97ba667a1e..011b7faa91 100644
 -
 +    State::DoState(system, p);
 +  });
++  StateTimerEnd(t0, "write", size);
    return true;
  }
  
-@@ -615,27 +848,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +869,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5903,7 +5924,7 @@ index 97ba667a1e..011b7faa91 100644
  }
  
 diff --git a/Source/Core/DolphinLibretro/Video.cpp b/Source/Core/DolphinLibretro/Video.cpp
-index a2366e7153..1dbb38a002 100644
+index a2366e7153..88049df9fc 100644
 --- a/Source/Core/DolphinLibretro/Video.cpp
 +++ b/Source/Core/DolphinLibretro/Video.cpp
 @@ -3,6 +3,11 @@
@@ -5918,7 +5939,7 @@ index a2366e7153..1dbb38a002 100644
  
  #include <cassert>
  #include <memory>
-@@ -207,6 +212,31 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int
+@@ -207,6 +212,39 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int
        }
        INFO_LOG_FMT(VIDEO, "Video - SetHWRender - using {}", api_name);
        Config::SetBase(Config::MAIN_GFX_BACKEND, "OGL");
@@ -5945,12 +5966,20 @@ index a2366e7153..1dbb38a002 100644
 +                                         ShaderCompilationMode::AsynchronousUberShaders);
 +          INFO_LOG_FMT(VIDEO, "WebGPU: ubershaders ({})", uber == 2 ? "exclusive" : "hybrid");
 +        }
++        // Save states without the texture cache's EFB/XFB copies: WebGPU reads
++        // GPU memory back asynchronously, so the texels saved were stale
++        // (whatever an earlier readback left) and only made each state larger
++        // and slower (a GPU copy per texture while the game is paused). After
++        // a load the game redraws its copies, as with Dolphin's own setting
++        // off. globalThis.DOLPHIN_STATE_TEXTURES = 1 keeps them.
++        if (WebGLDebugFlag("DOLPHIN_STATE_TEXTURES", 0) == 0)
++          Config::SetCurrent(Config::GFX_SAVE_TEXTURE_CACHE_TO_STATE, false);
 +      }
 +#endif
        success = true;
      }
      else
-@@ -556,6 +586,22 @@ bool Video_InitializeBackend()
+@@ -556,6 +594,22 @@ bool Video_InitializeBackend()
      return false;
    }
  

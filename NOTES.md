@@ -922,3 +922,29 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   dual core), transbench `9bd1 bb6b`. fpbench rate, dual core, medians of 3:
   6742 (quant on) vs 6878 it/s (off): within run-to-run noise (6483-7273),
   as expected now that the float-type code is identical.
+
+## Save-state hitches (2026-12-07)
+- The arcade page autosaves a resume state every 30 s (and one for the cloud
+  every 3 min). A GameCube state is ~87-91 MB (24 MB RAM, 16 MB ARAM, 32 MB
+  fake VMEM, ...). Measured on the build VM (fpbench, WebGPU, dual core):
+  Dolphin's part is small (measure 0.1 ms, write ~15 ms); RetroArch's
+  `save_state_info` ~20 ms in all (calloc + write); the JS copy out of the
+  wasm heap ~44 ms; the page's IndexedDB `put` ~110 ms of synchronous
+  structured clone on the main thread. Old path: ~220-290 ms main-thread
+  stall per autosave here.
+- Core: under WebGPU, states no longer include the texture cache's EFB/XFB
+  copies (`GFX_SAVE_TEXTURE_CACHE_TO_STATE` off; `DOLPHIN_STATE_TEXTURES=1`
+  keeps them). WebGPU readbacks are asynchronous, so the texels saved were
+  stale anyway (StagingTexture::Map returns whatever arrived earlier, and the
+  readback texture is reset at the end of every save), while each copy cost a
+  GPU copy + map while the game was paused. fpbench state 91.3 -> 87.4 MB;
+  games with many EFB copies save more. Loading such a state: the game redraws
+  its copies (as with Dolphin's own setting off; the GL path already
+  invalidated the cache on load). Load tested: no errors, frames continue.
+- `DOLPHIN_STATE_TIMING=1` logs each state pass's time and size.
+- Website (emuEgg.js + new stateWorker.js): the state is copied out of the
+  core's shared memory and written to IndexedDB by a worker; the main thread
+  only calls `_save_state_info`. The cloud upload reuses the autosave's state
+  (the worker also hashes and gzips it). Main-thread gaps with the worker
+  path matched the idle baseline on the VM (~110 ms there, from the emulator's
+  own frames); the old path added ~110 ms on top.
