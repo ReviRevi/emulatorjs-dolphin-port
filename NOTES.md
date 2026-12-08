@@ -728,3 +728,64 @@ remaining Interpreter fallbacks (~0.6% of time, mostly mtmsr).
 - "Speed Hack" OnFrame patches from the shipped INIs (Twilight Princess's
   Hyrule Field Speed Hack, GC and Wii versions) are enabled by default;
   DOLPHIN_SPEED_PATCHES=0 leaves them off.
+
+## WebGPU optimization pass (2026-12-07, tag `webgpu-pre-opt` = before)
+- **Rings in wasm memory.** Vertex (48 MB), index (8 MB) and uniform (8 MB)
+  rings are allocated by `WGPU::VertexManager`; `ResetBuffer` points Dolphin's
+  vertex loader and index generator straight into them, `CommitBuffer` only
+  records offsets, uniform blocks are copied in once (`OP_UBO` carries just
+  slot + offset). A 6-word dirty-range struct in wasm memory tells the runtime
+  what to `writeBuffer` (directly from HEAPU8) at each submit. Before, every
+  draw made three wasm->JS calls (vertices and indices returned values, so they
+  also flushed the command batch) and data was copied heap -> JS mirror ->
+  GPU. Now a draw is only batched commands. Wraps submit first; a uniform wrap
+  re-uploads all three GX blocks.
+- **Readbacks** no longer submit mid-frame: `stFlush` queues the maps for the
+  next natural submit (normally present); `Map()` was already non-blocking, so
+  the data arrives no later. Map buffers are reused per staging texture, and
+  rows are written straight into the staging texture's `m_data` in the heap.
+  D24S8 readbacks go through the depth copy (below) instead of being skipped.
+- **Shared layouts.** Bind group layouts / pipeline layouts are cached by their
+  binding list; bind groups are cached per layout, so pipelines with the same
+  bindings share them and switching between them keeps group 1 bound. No more
+  global bind-group cache clear on every texture destroy (keys use unique view
+  ids). Group 0 is only re-set when its dynamic offsets change. Layouts with no
+  textures get an (empty) bind group set, as validation requires.
+- **Depth for sampling.** The r32float copy is made by a small render pass
+  (`textureLoad` on a depth-only view) instead of copyTextureToBuffer +
+  copyBufferToTexture through a new buffer; works for every depth format. It's
+  only redone after a draw with depth writes, a depth clear, an upload or a copy
+  (before: every pass with a depth attachment marked it stale), and before the
+  pass begins (`prepShadows`), never mid-pass.
+- **Upload pool:** in-stream texture uploads use pooled MAP_WRITE buffers
+  (power-of-two sizes, re-mapped after the submit that used them, 48 MB cap).
+- **Palette rows:** 256 (was 64, which forced a submit after 64 palettes).
+- **Present:** the GL texture the frame passes through gets `texStorage2D`
+  once per size and `texSubImage2D` per frame (both present paths).
+- **Ids** are reused after destroy (free list).
+- **Async shader translation:** GLSL->WGSL runs in a Web Worker (Blob worker
+  with the same translator + naga). Shaders not in the IndexedDB cache are
+  created without a module; GX pipelines wait for them (draws skipped until
+  ready); utility/uber pipelines translate a pending shader synchronously.
+  `DOLPHIN_WEBGPU_ASYNC_SHADERS = 0` turns it off.
+- **Flags:** primitive restart on (`DOLPHIN_WEBGPU_PRIMRESTART = 0` turns it
+  off). Depth clamp is opt-in, `DOLPHIN_WEBGPU_DEPTHCLAMP = 1`, and only with
+  the `depth-clip-control` and `clip-distances` features (Dolphin then writes
+  gl_ClipDistance; untested whether naga's output is accepted).
+- New `Module.__wgpu.stats` counters: layouts, bindGroups, depthCopies,
+  uploadBufs, readbackBufs, shadersAsync, shadersForcedSync, skipNoRings.
+- Not done: presenting straight to a WebGPU canvas (skipping RetroArch's GL),
+  which needs a plan for RetroArch's menu/overlays.
+- Testing here: the runtime was run in node against a recording mock of WebGPU
+  (rings, layouts, depth copies, pooled uploads, readbacks, worker translation
+  incl. failures, id reuse). Headless Chrome/SwiftShader, menu FIFO (blah.dff),
+  single core, 45 s: no [wgpu] errors or validation messages, 715 frames (old
+  core 713: SwiftShader-bound, so no speed signal), ~1 submit and ~3
+  writeBuffers per frame, 5 layouts / 25 bind groups total; more draws skipped
+  on first sight (358 vs 60) because new shaders now wait for the worker (no
+  shader cache in a fresh profile). Dual core + GPU worker on fpbench.dol: runs,
+  no errors. (FIFO replay in dual core hangs at boot headless with the old core
+  too.) Not run on a real GPU. Built with system LLVM 18 + emscripten 3.1.52 +
+  binaryen 115 (emsdk downloads blocked), zlib port from a git clone of v1.2.13,
+  bzip2 submodule from github.com/libarchive/bzip2; linked with
+  DOLPHIN_EXTRA_LDFLAGS=--profiling-funcs.
