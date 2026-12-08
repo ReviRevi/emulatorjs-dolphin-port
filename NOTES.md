@@ -875,3 +875,34 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   shader UID list in the arcade's cloud storage; the first player deposits
   it, later players precompile from it (Dolphin's "compile shaders before
   starting" with a progress bar).
+
+## JIT experiments that didn't pay off (2026-12-07) + Wind Waker override
+- **Curated per-game overrides** (`DOLPHIN_GAME_OVERRIDES=0` off), in
+  ApplySpeedOverrides: The Wind Waker (GZL*) gets CPU EFB access off (only the
+  sun's lens-flare occlusion uses it; the flare shows through walls). Its EFB
+  copies to RAM stay on (Picto Box). Dolphin's defaults are already the fast
+  settings (EFBToTexture on, EFB access off); 161 game INIs force EFB copies to
+  RAM and 43 force EFB access because the game needs them (e.g. Mario
+  Sunshine's goop), so neither is overridden globally.
+- **Cross-module call cost:** V8 microbenchmark (bench in session, 64 tiny
+  functions tail-calling each other): separate modules 8.3 ns per tail call,
+  same module indirect 3.7 ns, same module direct 1.8 ns. Suggested ~15% of
+  TP's CPU thread (~27M block transitions/s) was module crossings.
+- **Batched compilation** (hot blocks queued, compiled 32 or all-at-once per
+  module) was built and reverted: on `test-content/transbench` (64 small
+  functions called through a pointer table, ~30M transitions/s) all hot
+  blocks in ONE module vs one module per block: 288 vs 288 it/s (medians of
+  3, dual core). The crossing itself isn't what a transition costs in the real
+  code (block lookup, downcount, register flush/reload around it are), and
+  batching delays compilation. Also `--js-flags=--no-liftoff` (everything
+  optimized up front): no change, so V8 tier-up isn't holding blocks back
+  either.
+- TP trace (2026-12-07 20:27, dual core, this build): CPU thread 95% busy,
+  6829 distinct blocks, top 10 = 5% of the thread, 808 blocks for half the
+  compiled-code time: flat, no game-specific hot spot. Interpreter fallbacks
+  0.4%. `CachedInterpreter::Run` self 12.8% (+2.8% js-to-wasm): still
+  unexplained; `_dolphin_jit_stats()` from TP would say whether it's slice ends
+  or chaining misses. Static op histogram of 8 dumped TP hot blocks: f64
+  arithmetic is a tiny share; constants, masks, local/state moves and address
+  checks dominate.
+- `test-content/transbench`: checksum `9bd1 bb6b` (JIT off, on).

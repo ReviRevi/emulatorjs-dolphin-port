@@ -5559,7 +5559,7 @@ index 159e6a6..361c500 100644
    Boot.cpp
    Host.cpp
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..6cd4a928fa 100644
+index 97ba667a1e..011b7faa91 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,12 @@
@@ -5598,7 +5598,7 @@ index 97ba667a1e..6cd4a928fa 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +258,136 @@ void retro_reset(void)
+@@ -242,8 +258,151 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -5672,6 +5672,21 @@ index 97ba667a1e..6cd4a928fa 100644
 +    Config::SetCurrent(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM, true);
 +    printf("[dolphin] EFB copies stay on the GPU (DOLPHIN_EFB_TO_TEXTURE)\n");
 +  }
++  // Curated per-game overrides: only settings whose effect in that game is
++  // known and harmless (no crashes, no broken gameplay). Dolphin's own game
++  // INIs stay in charge otherwise. globalThis.DOLPHIN_GAME_OVERRIDES = 0 off.
++  if (WebGLDebugFlag("DOLPHIN_GAME_OVERRIDES", 1) != 0)
++  {
++    const std::string id = SConfig::GetInstance().GetGameID();
++    // The Wind Waker: CPU EFB reads only feed the sun's lens-flare
++    // occlusion (the flare then shows through walls); each read makes the
++    // CPU thread wait for the GPU. EFB copies to RAM stay on (Picto Box).
++    if (id.rfind("GZL", 0) == 0)
++    {
++      Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
++      printf("[dolphin] game override: CPU EFB access off (lens flare shows through walls)\n");
++    }
++  }
 +  if (WebGLDebugFlag("DOLPHIN_EFB_ACCESS", 1) == 0)
 +  {
 +    Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
@@ -5735,7 +5750,7 @@ index 97ba667a1e..6cd4a928fa 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,10 +685,67 @@ void retro_run(void)
+@@ -541,10 +700,67 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -5803,7 +5818,7 @@ index 97ba667a1e..6cd4a928fa 100644
    }
    else
    {
-@@ -552,32 +753,66 @@ void retro_run(void)
+@@ -552,32 +768,66 @@ void retro_run(void)
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -5884,7 +5899,7 @@ index 97ba667a1e..6cd4a928fa 100644
    return size;
  }
  
-@@ -586,27 +821,10 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +836,10 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -5915,7 +5930,7 @@ index 97ba667a1e..6cd4a928fa 100644
    return true;
  }
  
-@@ -615,27 +833,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +848,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
