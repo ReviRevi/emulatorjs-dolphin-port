@@ -11628,7 +11628,7 @@ index 55a3b9fc41..ddf758928d 100644
  
    // "Cache data" can be used to assist a driver with creating pipelines by using previously
 diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
-index 4ced7bf525..c45cfa55bf 100644
+index 4ced7bf525..d402c08b0b 100644
 --- a/Source/Core/DolphinLibretro/Input.cpp
 +++ b/Source/Core/DolphinLibretro/Input.cpp
 @@ -233,19 +233,26 @@ static struct retro_input_descriptor descWiimoteSideways[] = {
@@ -11792,7 +11792,7 @@ index 4ced7bf525..c45cfa55bf 100644
    if (system.IsWii() && port < 4 && device != RETRO_DEVICE_NONE &&
        !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
      device = wii_port_device(device, altGCPorts);
-@@ -1517,8 +1632,9 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1517,16 +1632,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
    gcMainStick->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
    gcCStick->SetControlExpression(0, "`" + devAnalog + ":Y1-`");     // Up
    gcCStick->SetControlExpression(1, "`" + devAnalog + ":Y1+`");     // Down
@@ -11804,7 +11804,24 @@ index 4ced7bf525..c45cfa55bf 100644
    gcDPad->SetControlExpression(0, "Up");                            // Up
    gcDPad->SetControlExpression(1, "Down");                          // Down
    gcDPad->SetControlExpression(2, "Left");                          // Left
-@@ -1754,10 +1870,13 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+   gcDPad->SetControlExpression(3, "Right");                         // Right
+-  gcTriggers->SetControlExpression(0, "`" + devAnalog + ":Trigger0+`|(L2&!`" + devAnalog +
+-                                      ":Trigger0+`)");  // L-trigger Full Press
+-  gcTriggers->SetControlExpression(1, "`" + devAnalog + ":Trigger1+`|(R2&!`" + devAnalog +
+-                                      ":Trigger1+`)");  // R-trigger Full Press
++  // The digital click needs the trigger (nearly) all the way down, as on the
++  // GameCube pad; without an analog reading (keyboard, digital triggers) L2/R2
++  // press it (`!` is 1 - x in Dolphin's expressions, hence the `> 0`: a
++  // half-pulled trigger must not count as a click). Sunshine's spray, for one,
++  // depends on the range in between.
++  gcTriggers->SetControlExpression(0, "(`" + devAnalog + ":Trigger0+` > 0.95)|(L2&!(`" + devAnalog +
++                                      ":Trigger0+` > 0))");  // L-trigger Full Press
++  gcTriggers->SetControlExpression(1, "(`" + devAnalog + ":Trigger1+` > 0.95)|(R2&!(`" + devAnalog +
++                                      ":Trigger1+` > 0))");  // R-trigger Full Press
+   gcTriggers->SetControlExpression(2,
+                                    "`" + devAnalog + ":Trigger0+`|L3");  // L-trigger Soft Press
+   gcTriggers->SetControlExpression(3,
+@@ -1754,10 +1875,13 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
        }
        else
        {
@@ -11822,7 +11839,7 @@ index 4ced7bf525..c45cfa55bf 100644
        }
  
        if (dsu_enabled)
-@@ -1854,20 +1973,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1854,20 +1978,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
            if (wmAccelOff) wmAccelOff->SetControlExpression(i, "");
            if (wmGyroOff) wmGyroOff->SetControlExpression(i, "");
          }
@@ -11874,7 +11891,7 @@ index 4ced7bf525..c45cfa55bf 100644
  
      f.irModifier = true;
      f.swingModifier = true;
-@@ -1877,9 +2019,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1877,9 +2024,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
      f.irPassthrough = true;
      Libretro::Input::UpdateWiimoteMappings(f, port, device);
  

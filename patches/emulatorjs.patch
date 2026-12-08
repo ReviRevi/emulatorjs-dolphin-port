@@ -71,7 +71,7 @@ index 6d76007..fd3dd5a 100644
 -export const requiresWebGL2 = ["ppsspp", "azahar"];
 +export const requiresWebGL2 = ["ppsspp", "azahar", "dolphin"];
 diff --git a/data/src/emulator.js b/data/src/emulator.js
-index fce1457..79dd24c 100644
+index fce1457..ae65823 100644
 --- a/data/src/emulator.js
 +++ b/data/src/emulator.js
 @@ -867,6 +867,9 @@ class EmulatorJS {
@@ -84,7 +84,37 @@ index fce1457..79dd24c 100644
      }
  
      /**
-@@ -1852,38 +1855,31 @@ class EmulatorJS {
+@@ -1153,6 +1156,7 @@ class EmulatorJS {
+         this.gamepad.on("axischanged", this.gamepadEvent.bind(this));
+         this.gamepad.on("buttondown", this.gamepadEvent.bind(this));
+         this.gamepad.on("buttonup", this.gamepadEvent.bind(this));
++        this.gamepad.on("buttonvalue", this.gamepadEvent.bind(this));
+     }
+     getGamepadSelectionValue(gamepadIndex) {
+         const gamepad = this.gamepad.gamepads.find((candidate) => candidate && candidate.index === gamepadIndex);
+@@ -1726,7 +1730,7 @@ class EmulatorJS {
+         const skippedZero = (value !== 0) && (value + oldValue === 0);
+ 
+         if (this.frontend.isRemapping()) {
+-            if ("buttonup" === e.type || (e.type === "axischanged" && value === 0)) return;
++            if ("buttonup" === e.type || "buttonvalue" === e.type || (e.type === "axischanged" && value === 0)) return;
+             const target = this.frontend.getRemapTarget();
+             const num = target.num;
+             const player = parseInt(target.player);
+@@ -1760,6 +1764,12 @@ class EmulatorJS {
+                     } else {
+                         this.gameManager.simulateInput(i, j, value);
+                     }
++                } else if (e.type === "buttonvalue") {
++                    // L2 / R2 bound to an analog trigger: also send how far it's
++                    // pulled (inputs 24 / 25), read by cores as analog L2 / R2.
++                    if ((j === 12 || j === 13) && (controlValue === e.label || controlValue === e.index)) {
++                        this.gameManager.simulateInput(i, 24 + j - 12, Math.round(0x7fff * e.value));
++                    }
+                 } else if (e.type === "axischanged") {
+                     if (typeof controlValue === "string" && controlValue.split(":")[0] === e.axis) {
+                         if (isAnalog) {
+@@ -1852,38 +1862,31 @@ class EmulatorJS {
          return null;
      }
      getCoreSettings() {
@@ -142,3 +172,37 @@ index fce1457..79dd24c 100644
      }
      loadSettings() {
          if (!window.localStorage || this.config.disableLocalStorage) return;
+diff --git a/data/src/gamepad.js b/data/src/gamepad.js
+index 8b42485..acabe16 100644
+--- a/data/src/gamepad.js
++++ b/data/src/gamepad.js
+@@ -77,15 +77,25 @@ class GamepadHandler {
+                 })
+ 
+                 gamepad.buttons.forEach((button, buttonIndex) => {
+-                    let pressed = oldGamepad.buttons[buttonIndex] === 1.0;
+-                    if (typeof oldGamepad.buttons[buttonIndex] === "object") {
+-                        pressed = oldGamepad.buttons[buttonIndex].pressed;
++                    const old = oldGamepad.buttons[buttonIndex];
++                    let pressed = old === 1.0;
++                    let oldValue = typeof old === "number" ? old : 0;
++                    if (typeof old === "object" && old) {
++                        pressed = old.pressed;
++                        oldValue = typeof old.value === "number" ? old.value : (old.pressed ? 1 : 0);
+                     }
+                     let pressed2 = button === 1.0;
++                    let value2 = typeof button === "number" ? button : 0;
+                     if (typeof button === "object") {
+                         pressed2 = button.pressed;
++                        value2 = typeof button.value === "number" ? button.value : (button.pressed ? 1 : 0);
++                    }
++                    gamepadToSave.buttons[buttonIndex] = {pressed:pressed2, value:value2};
++                    // Analog buttons (triggers): how far they're pulled, for cores
++                    // that read them as analog (GameCube L/R).
++                    if (Math.abs(value2 - oldValue) >= 0.01 || (value2 === 0) !== (oldValue === 0)) {
++                        this.dispatchEvent('buttonvalue', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), value: value2, gamepadIndex: gamepad.index});
+                     }
+-                    gamepadToSave.buttons[buttonIndex] = {pressed:pressed2};
+                     if (pressed !== pressed2) {
+                         if (pressed2) {
+                             this.dispatchEvent('buttondown', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), gamepadIndex: gamepad.index});

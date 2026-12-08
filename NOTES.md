@@ -1099,3 +1099,22 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   within noise. Expected anyway: V8 same-module indirect vs direct tail call
   is ~3.7 vs 1.8 ns, and the guards eat most of that.
 - Reverted (code not kept). Batching already took the cross-module cost.
+
+## Analog triggers (2026-12-08)
+- GameCube L/R are analog (Sunshine's spray, many racing games); the gamepad's
+  triggers only arrived as pressed / not pressed. Three layers:
+  - EmulatorJS `gamepad.js`: a `buttonvalue` event when a button's analog
+    value changes (>= 0.01); `emulator.js` sends it for whatever is bound to
+    L2 / R2 as new inputs 24 / 25 (0..0x7fff) next to the digital press.
+  - RetroArch `emulatorjs_input.c`: keymap slots 24 / 25; RETRO_DEVICE_ANALOG
+    with RETRO_DEVICE_INDEX_ANALOG_BUTTON returns them for L2 / R2 (0 falls
+    back to the digital button, as before). In patches/retroarch-emulatorjs.patch.
+  - Core (Input.cpp): the analog L/R were already `Trigger0+/1+`; the digital
+    click (full press) was `Trigger | (L2 & !Trigger)`, so any pull past 50%
+    counted as a click, and `!` being 1 - x in Dolphin's expressions made a
+    half-pulled trigger with the digital press a click too. Now
+    `(Trigger > 0.95) | (L2 & !(Trigger > 0))`.
+- Tested: a fake standard gamepad in headless Chrome, left trigger 0.3 / 0.7
+  / 1.0 / 0 -> simulate_input(0, 24, 9830 / 22937 / 32767 / 0) plus the
+  digital L2. Not verifiable here on the core end (no input test program):
+  check in a game.

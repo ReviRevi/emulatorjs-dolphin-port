@@ -1156,6 +1156,7 @@ class EmulatorJS {
         this.gamepad.on("axischanged", this.gamepadEvent.bind(this));
         this.gamepad.on("buttondown", this.gamepadEvent.bind(this));
         this.gamepad.on("buttonup", this.gamepadEvent.bind(this));
+        this.gamepad.on("buttonvalue", this.gamepadEvent.bind(this));
     }
     getGamepadSelectionValue(gamepadIndex) {
         const gamepad = this.gamepad.gamepads.find((candidate) => candidate && candidate.index === gamepadIndex);
@@ -1729,7 +1730,7 @@ class EmulatorJS {
         const skippedZero = (value !== 0) && (value + oldValue === 0);
 
         if (this.frontend.isRemapping()) {
-            if ("buttonup" === e.type || (e.type === "axischanged" && value === 0)) return;
+            if ("buttonup" === e.type || "buttonvalue" === e.type || (e.type === "axischanged" && value === 0)) return;
             const target = this.frontend.getRemapTarget();
             const num = target.num;
             const player = parseInt(target.player);
@@ -1762,6 +1763,12 @@ class EmulatorJS {
                         isButtonUp ? this.stopAutofire(i, j) : this.startAutofire(i, j, inputValue);
                     } else {
                         this.gameManager.simulateInput(i, j, value);
+                    }
+                } else if (e.type === "buttonvalue") {
+                    // L2 / R2 bound to an analog trigger: also send how far it's
+                    // pulled (inputs 24 / 25), read by cores as analog L2 / R2.
+                    if ((j === 12 || j === 13) && (controlValue === e.label || controlValue === e.index)) {
+                        this.gameManager.simulateInput(i, 24 + j - 12, Math.round(0x7fff * e.value));
                     }
                 } else if (e.type === "axischanged") {
                     if (typeof controlValue === "string" && controlValue.split(":")[0] === e.axis) {

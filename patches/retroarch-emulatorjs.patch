@@ -1,5 +1,5 @@
 diff --git a/Makefile.emulatorjs b/Makefile.emulatorjs
-index b5862b3..e95cc33 100644
+index b5862b37f2..e95cc336bb 100644
 --- a/Makefile.emulatorjs
 +++ b/Makefile.emulatorjs
 @@ -287,6 +287,11 @@ ifneq (,$(findstring ppsspp,$(TARGET)))
@@ -15,7 +15,7 @@ index b5862b3..e95cc33 100644
    DEFINES += -DHAVE_STATIC_DUMMY
  else
 diff --git a/emscripten/library_platform_emscripten.js b/emscripten/library_platform_emscripten.js
-index 73ff846..77085ee 100644
+index 73ff846452..77085ee90c 100644
 --- a/emscripten/library_platform_emscripten.js
 +++ b/emscripten/library_platform_emscripten.js
 @@ -161,7 +161,10 @@ var LibraryPlatformEmscripten = {
@@ -30,7 +30,7 @@ index 73ff846..77085ee 100644
        } else if (!state && RPE.sentinelPromise) {
           try {
 diff --git a/emulatorjs/build-emulatorjs.sh b/emulatorjs/build-emulatorjs.sh
-index 3c05ecf..f0cacec 100755
+index 3c05ecf138..f0cacecc21 100755
 --- a/emulatorjs/build-emulatorjs.sh
 +++ b/emulatorjs/build-emulatorjs.sh
 @@ -61,13 +61,13 @@ fi
@@ -53,3 +53,52 @@ index 3c05ecf..f0cacec 100755
  no7Zip=("bsnes")
  needsAsync=("mupen64plus_next" "dosbox_pure" "ppsspp" "azahar" "bsnes" "bluemsx" "scummvm")
  
+diff --git a/input/drivers/emulatorjs_input.c b/input/drivers/emulatorjs_input.c
+index 564fee5158..6d55114627 100644
+--- a/input/drivers/emulatorjs_input.c
++++ b/input/drivers/emulatorjs_input.c
+@@ -656,6 +656,8 @@ static struct rwebinput_code_to_key keymap[] =
+    { 21, 0, 0, 0, 0 }, //R STICK LEFT
+    { 22, 0, 0, 0, 0 }, //R STICK DOWN
+    { 23, 0, 0, 0, 0 }, //R STICK UP
++   { 24, 0, 0, 0, 0 }, //L2 analog (0..0x7fff)
++   { 25, 0, 0, 0, 0 }, //R2 analog (0..0x7fff)
+ };
+ 
+ void simulate_input(int user, int key, int down)
+@@ -686,6 +688,18 @@ void zero_inputs()
+     }
+ }
+ 
++static int ejs_value(int user, int id) {
++    for (int i=0; i<ARRAY_SIZE(keymap); i++) {
++        if (keymap[i].id == id) {
++            if (user == 0) return keymap[i].down_1;
++            if (user == 1) return keymap[i].down_2;
++            if (user == 2) return keymap[i].down_3;
++            if (user == 3) return keymap[i].down_4;
++        }
++    }
++    return 0;
++}
++
+ int ejs_is_pressed(int user, int id) {
+     if (id >=24) return 0;
+     for (int i=0; i<ARRAY_SIZE(keymap); i++) {
+@@ -752,6 +766,16 @@ static int16_t rwebinput_input_state(
+          }
+          break;
+       case RETRO_DEVICE_ANALOG:
++         /* Analog L2 / R2 from the page's gamepad (simulate_input 24 / 25);
++          * 0 leaves it to the digital button. */
++         if (idx == RETRO_DEVICE_INDEX_ANALOG_BUTTON)
++         {
++            if (id == RETRO_DEVICE_ID_JOYPAD_L2)
++               return (int16_t)ejs_value(port, 24);
++            if (id == RETRO_DEVICE_ID_JOYPAD_R2)
++               return (int16_t)ejs_value(port, 25);
++            return 0;
++         }
+          if (binds[port])
+          {
+             int id_minus_key      = 0;

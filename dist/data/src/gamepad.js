@@ -77,15 +77,25 @@ class GamepadHandler {
                 })
 
                 gamepad.buttons.forEach((button, buttonIndex) => {
-                    let pressed = oldGamepad.buttons[buttonIndex] === 1.0;
-                    if (typeof oldGamepad.buttons[buttonIndex] === "object") {
-                        pressed = oldGamepad.buttons[buttonIndex].pressed;
+                    const old = oldGamepad.buttons[buttonIndex];
+                    let pressed = old === 1.0;
+                    let oldValue = typeof old === "number" ? old : 0;
+                    if (typeof old === "object" && old) {
+                        pressed = old.pressed;
+                        oldValue = typeof old.value === "number" ? old.value : (old.pressed ? 1 : 0);
                     }
                     let pressed2 = button === 1.0;
+                    let value2 = typeof button === "number" ? button : 0;
                     if (typeof button === "object") {
                         pressed2 = button.pressed;
+                        value2 = typeof button.value === "number" ? button.value : (button.pressed ? 1 : 0);
                     }
-                    gamepadToSave.buttons[buttonIndex] = {pressed:pressed2};
+                    gamepadToSave.buttons[buttonIndex] = {pressed:pressed2, value:value2};
+                    // Analog buttons (triggers): how far they're pulled, for cores
+                    // that read them as analog (GameCube L/R).
+                    if (Math.abs(value2 - oldValue) >= 0.01 || (value2 === 0) !== (oldValue === 0)) {
+                        this.dispatchEvent('buttonvalue', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), value: value2, gamepadIndex: gamepad.index});
+                    }
                     if (pressed !== pressed2) {
                         if (pressed2) {
                             this.dispatchEvent('buttondown', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), gamepadIndex: gamepad.index});
