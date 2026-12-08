@@ -1042,3 +1042,28 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   pipelines they break (the first readout added both). User report: Super
   Paper Mario showed 64 failed, Paper Mario: TTYD 97 (both counts summed) —
   to collect and fix next.
+
+## Native SDK routines: measured, not worth doing for TP (2026-12-08)
+- Idea: recognize hot Nintendo SDK routines (memcpy/memset, PSMTX/PSVEC
+  matrix math, GX register writes, libm) and run native versions instead of
+  emulating them instruction by instruction.
+- Measured first, with the Ordon trace (2026-12-07 23:57, batching fix in)
+  and the TP decomp's GZ2E01 symbol list (zeldaret/tp
+  config/GZ2E01/symbols.txt). New `scripts/symprof.py` maps every compiled
+  block (ppc_<address>) to its function and ranks them.
+- Result: 88.5% of the CPU thread is in game code, spread over ~3,150
+  functions; the hottest is 1.6%. By area: J3D models/animation 21.7%,
+  collision (dBg/cBg) 13.6%, lighting 5.7%, audio 5.9%, actor lists 5.4%,
+  other game code 27.7%, the whole SDK (GX, PSMTX/PSVEC, libc, libm, OS)
+  7.9% over dozens of routines. Biggest SDK routine: PSMTXConcat 1.25%; then
+  __ieee754_sqrt 0.31%, GXSetTexCoordGen2 0.25%, GXLoadTexObj 0.24%,
+  PSVECDotProduct 0.20%. memcpy/memset aren't in the list at all.
+- Native versions of the top PSMTX/PSVEC routines (~1.9% together) would save
+  maybe 1%, and must match Dolphin's paired-single rounding bit for bit
+  (Force25Bit, FPSCR/FPRF effects) or physics and animation drift; GX writes
+  would need the gather pipe replicated. Not done: risk out of proportion to
+  ~1%.
+- What the profile does say: the cost is per-instruction overhead spread over
+  all game code (memory-access checks, block transitions, register traffic),
+  so the general JIT items are the levers: direct calls within a batch module,
+  compiling hot paths of blocks together, cheaper memory access.
