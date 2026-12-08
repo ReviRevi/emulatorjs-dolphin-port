@@ -948,3 +948,37 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   (the worker also hashes and gzips it). Main-thread gaps with the worker
   path matched the idle baseline on the VM (~110 ms there, from the emulator's
   own frames); the old path added ~110 ms on top.
+
+## Batched block modules; pipelining default (2026-12-07)
+- **Frame pipelining is on by default** on desktops with 8+ threads
+  (`dolphin_debug_flag` in GLUtil.cpp; `DOLPHIN_PIPELINE_FRAMES=0/1`
+  overrides). User, i7-11800H: Twilight Princess quiet areas ~60% -> ~95%,
+  Ordon 50% -> 55-60%, no added latency noticed. Off on phones (UA /
+  userAgentData.mobile) and smaller machines.
+- **Ordon trace (pipelining on):** CPU thread ~98% busy; the page thread ~70%
+  waiting for it (spinning: the main thread can't block); vertex loading /
+  culling ~2%, so TP's `CPUCull` isn't the issue. jit_stats: 3.1 dispatches
+  per slice, 0.3% interpreted. Slowdown scales with NPC count (game code).
+- **`CachedInterpreter::Run` self time explained:** 10% in TP but 0.2-0.5% in
+  every test program (CPU-thread profiles via CDP worker sessions,
+  test/wprof.mjs). New `test-content/transbench4k` (transbench with 4096
+  functions, checksum `e359 36cb`): Run self 26% + CPU::CPUManager::Run 11%,
+  4x slower per transition than 64-function transbench, all blocks compiled
+  and chained (1.0 dispatch per slice). So the time is block-to-block jumps
+  that the profiler charges to the frame under the chain. Chrome 158
+  microbenchmark (4096 functions tail-calling in a pseudo-random walk):
+  separate modules 195 ns per call; modules of 16: 107; 64: 93; 256: 89; one
+  module: 55-59 ns. With 64 functions: 31 vs 4 ns. The earlier batching try
+  was measured on 64-function transbench, where it didn't show.
+- **Batched modules:** a block reaching the threshold is compiled into the
+  batch (`calls = WASM_JIT_PENDING`, keeps running interpreted); the batch is
+  installed as one module (exports f0..fN) when it has 64 blocks
+  (`DOLPHIN_WASM_JIT_BATCH`, 1 = old behaviour), 1 MB of code, or has waited
+  64 timing slices (`DOLPHIN_WASM_JIT_BATCH_WAIT`). A module that fails is
+  retried one block at a time. OnDestroyBlock drops pending blocks from the
+  batch. The threshold test is now `calls < THRESHOLD` (sentinels above it).
+  transbench4k single core (dual core on the 2-core VM is bimodal noise):
+  57-61 it/s with 1, 71-74 with 32, 72-76 with 128, 76-78 with 256.
+  Checksums unchanged (fpbench, psqtest single/dual, transbench, transbench4k
+  single/dual); save/load OK single and dual core.
+- A module stays alive while any of its blocks is; batches of 64 bound that.
