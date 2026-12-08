@@ -1067,3 +1067,21 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   all game code (memory-access checks, block transitions, register traffic),
   so the general JIT items are the levers: direct calls within a batch module,
   compiling hot paths of blocks together, cheaper memory access.
+
+## Two fixes from a TTYD console log (2026-12-08)
+- **Vertex loader JIT broken since batching (7474425):** BuildModule started
+  exporting "f0" (via BuildModuleMulti), but the vertex loader JIT's install
+  looks up exports["f"]: every compile failed ("WebAssembly.Table.set():
+  Argument 1 is invalid") and vertex loading fell back to the C++ loader.
+  BuildModule exports "f" again; the batched block install builds its modules
+  with BuildModuleMulti ("f<i>"). Menu FIFO: 1 wasm vertex loader, 0 failed.
+- **TTYD / Super Paper Mario failed shaders:** both game INIs set
+  BBoxEnable=True. The WebGPU backend has no bounding box
+  (bSupportsBBox=false), but ShaderHostConfig took bounding_box from the
+  config alone, so every ubershader declared the BBox storage buffer
+  (`coherent buffer BBox`, which naga rejects, and which the backend has no
+  binding for anyway): all ubershader pipelines failed (specialized shaders
+  already dropped it via backend_bbox). bounding_box now also requires
+  backend support. Effects that need bounding box behave as with Dolphin's
+  bbox off; real support (storage buffer + atomics + async readback) would be
+  separate work.

@@ -5037,10 +5037,10 @@ index 6653297..8815b4e 100644
  #undef LOOKUP_KV
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
 new file mode 100644
-index 0000000000..2c9c29e33a
+index 0000000000..b0340bdf2a
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,380 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5284,7 +5284,8 @@ index 0000000000..2c9c29e33a
 +inline std::vector<u8> BuildModuleMulti(const std::vector<std::pair<u32, u8>>& locals,
 +                                        const std::vector<const std::vector<u8>*>& codes,
 +                                        const std::vector<const char*>& names,
-+                                        u32 func_type = TYPE_I_V)
++                                        u32 func_type = TYPE_I_V,
++                                        const char* single_export = nullptr)
 +{
 +  CodeWriter m;
 +  // magic + version
@@ -5349,7 +5350,7 @@ index 0000000000..2c9c29e33a
 +      s.U32(func_type);
 +    section(3, s);
 +  }
-+  // Export section: "f0", "f1", ...
++  // Export section: "f0", "f1", ... (or single_export for a lone function)
 +  {
 +    CodeWriter s;
 +    s.U32(n);
@@ -5357,7 +5358,7 @@ index 0000000000..2c9c29e33a
 +    for (u32 i = 0; i < n; i++)
 +    {
 +      std::snprintf(ename, sizeof(ename), "f%u", i);
-+      s.Name(ename);
++      s.Name(n == 1 && single_export ? single_export : ename);
 +      s.Byte(0x00);  // func
 +      s.U32(i);
 +    }
@@ -5411,12 +5412,13 @@ index 0000000000..2c9c29e33a
 +  return std::move(m.bytes);
 +}
 +
-+// One function, exported as "f0".
++// One function, exported as "f" (what the vertex loader JIT's install looks
++// up; the batch install uses BuildModuleMulti's "f<i>").
 +inline std::vector<u8> BuildModule(const std::vector<std::pair<u32, u8>>& locals,
 +                                   const std::vector<u8>& code, const char* name = nullptr,
 +                                   u32 func_type = TYPE_I_V)
 +{
-+  return BuildModuleMulti(locals, {&code}, {name}, func_type);
++  return BuildModuleMulti(locals, {&code}, {name}, func_type, "f");
 +}
 +}  // namespace WasmJit
 diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.h b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
@@ -11961,3 +11963,20 @@ index 8793e14232..4963962688 100644
    constexpr const char WIIMOTE_CONTINUOUS_SCANNING[] = "dolphin_wiimote_continuous_scanning";
    constexpr const char ALT_GC_PORTS_ON_WII[] = "dolphin_alt_gc_ports_on_wii";
    constexpr const char WII_SPEAK_ENABLE[] = "dolphin_wiispeak_enable";
+diff --git a/Source/Core/VideoCommon/ShaderGenCommon.cpp b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+index 93a9686db1..ffb639e741 100644
+--- a/Source/Core/VideoCommon/ShaderGenCommon.cpp
++++ b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+@@ -21,7 +21,11 @@ ShaderHostConfig ShaderHostConfig::GetCurrent()
+   bits.per_pixel_lighting = g_ActiveConfig.bEnablePixelLighting;
+   bits.vertex_rounding = g_ActiveConfig.UseVertexRounding();
+   bits.fast_depth_calc = g_ActiveConfig.bFastDepthCalc;
+-  bits.bounding_box = g_ActiveConfig.bBBoxEnable;
++  // Only where the backend has bounding box support: otherwise (WebGPU) a
++  // game INI's BBoxEnable (Paper Mario: TTYD, Super Paper Mario) put a BBox
++  // storage buffer into every ubershader, which the backend can't bind, and
++  // those pipelines all failed.
++  bits.bounding_box = g_ActiveConfig.bBBoxEnable && g_backend_info.bSupportsBBox;
+   bits.backend_dual_source_blend = g_backend_info.bSupportsDualSourceBlend;
+   bits.backend_geometry_shaders = g_backend_info.bSupportsGeometryShaders;
+   bits.backend_early_z = g_backend_info.bSupportsEarlyZ;
