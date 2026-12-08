@@ -982,3 +982,33 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   Checksums unchanged (fpbench, psqtest single/dual, transbench, transbench4k
   single/dual); save/load OK single and dual core.
 - A module stays alive while any of its blocks is; batches of 64 bound that.
+
+## Per-game controls (2026-12-07)
+- **Wiimote device "Automatic (per game)"** (`dolphin_wiimote_default_device`,
+  now the default): a hand-picked table by the game ID's first three
+  characters (Input.cpp `auto_wii_device`). Dolphin's database doesn't record
+  how a game is held (GameTDB lists required extensions but not sideways).
+  Sideways: NSMB Wii, Kirby's Return to Dream Land, Kirby's Epic Yarn, Wario
+  Land: Shake It!, Super Paper Mario, Pokemon Battle Revolution, Mario Party
+  9, Punch-Out!!, Excite Truck. GameCube controller: Mario Kart Wii, Brawl,
+  Sonic Colors, Tatsunoko vs. Capcom. Nunchuk: DKC Returns, Galaxy 1/2, TP
+  Wii, Metroid Prime 3 / Trilogy, Okami, RE4 Wii, No More Heroes 1/2, Mario
+  Strikers Charged, Sin & Punishment 2, Pikmin 1/2 NPC. Classic: Xenoblade,
+  Monster Hunter Tri, Radiant Dawn; Classic Pro: GoldenEye 007. MotionPlus:
+  Wii Sports Resort; MotionPlus + Nunchuk: Skyward Sword. Unlisted games keep
+  the port's device. IDs checked against Data/Sys/wiitdb-en.txt.
+- **Sideways Wiimote on a gamepad:** 2 on the bottom face button (libretro B /
+  Xbox A), 1 on the left and right ones (Y|A), Wiimote A on top (X), B on LB,
+  shake on RT or RB, D-pad also on the left stick, tilt = right stick while
+  LT is held (the right stick otherwise still aims the pointer). Was 1 on the
+  bottom, 2 on the right, tilt on the left stick.
+- **GameCube camera stick left/right** (`dolphin_gc_camera_x`: auto / normal /
+  inverted): Automatic swaps it for The Wind Waker (GZL) and Twilight Princess
+  GC (GZ2), whose camera turns the other way to modern games; never
+  automatically where the C-stick isn't a camera (Smash).
+- Ports set before the game ID is known are redone once it is
+  (`Libretro::Input::OnGameIdKnown`, from ApplySpeedOverrides).
+- Not done: real Wii Remotes in the browser (no Bluetooth/HID backend in the
+  wasm build; would need WebHID), and requiring one for motion games.
+- Untested on the real games here (no discs): DOLs (game ID "ID-<name>") boot
+  and pass the checksums through the new paths.
