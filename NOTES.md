@@ -1085,3 +1085,17 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   backend support. Effects that need bounding box behave as with Dolphin's
   bbox off; real support (storage buffer + atomics + async readback) would be
   separate work.
+
+## Direct calls between blocks of a batch: no gain, reverted (2026-12-08)
+- Tried: compile a batch's blocks together at install time and, at an exit
+  with a fixed target (b, bc taken, fall-through) that's in the same module,
+  `return_call <index>` guarded by pc == target, MSR feature flags and a
+  per-block alive word (never reused; OnDestroyBlock clears it), instead of
+  the fast-map lookup + return_call_indirect.
+- New `test-content/jumpbench`: one function, 2048 labels each branching to
+  one of two nearby labels (checksum `7875 b24f`, same with the JIT off).
+  Only ~450 of ~4000 exits had their target in the same batch; single core,
+  3 runs each: 100/102/93 it/s with direct calls vs 118/97/84 without:
+  within noise. Expected anyway: V8 same-module indirect vs direct tail call
+  is ~3.7 vs 1.8 ns, and the guards eat most of that.
+- Reverted (code not kept). Batching already took the cross-module cost.
