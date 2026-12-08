@@ -1180,10 +1180,10 @@ index 3b4c4a0..382db62 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..7421e262b9
+index 0000000000..a0debc46e5
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3726 @@
+@@ -0,0 +1,3667 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2490,6 +2490,7 @@ index 0000000000..7421e262b9
 +    c.Block();  // $slow
 +    ea();
 +    c.LocalSet(L_EA);
++    bool quant_only = false;  // psq with an integer GQR type: no float path
 +    if (kind == Mem::PSQ_L || kind == Mem::PSQ_ST)
 +    {
 +      // HID2.LSQE must be set
@@ -2499,54 +2500,47 @@ index 0000000000..7421e262b9
 +      c.I32Eqz();
 +      c.BrIf(0);
 +      const bool load = kind == Mem::PSQ_L;
-+      // GQR: st_type 0-2, st_scale 8-13, ld_type 16-18, ld_scale 24-29
-+      auto push_type = [&] {
-+        e.PushSPR(SPR_GQR0 + gqr);
-+        if (load)
-+        {
-+          c.I32Const(16);
-+          c.I32ShrU();
-+        }
-+        c.I32Const(7);
-+        c.I32And();
-+      };
-+      if (!s_psq_quant)
++      // GQR: st_type 0-2, st_scale 8-13, ld_type 16-18, ld_scale 24-29.
++      // Compiled for the format the GQR holds when the block is compiled,
++      // behind a guard (the Interpreter takes over if the game changes it):
++      // float keeps the float path below (the code from before); integer
++      // types (4 u8, 5 u16, 6 s8, 7 s16) are inlined with the type and scale
++      // as constants, matching Helper_Dequantize / Helper_Quantize.
++      const u32 gqr_now = reinterpret_cast<const PowerPC::PowerPCState*>(
++                              static_cast<uintptr_t>(e.m.ppc))->spr[SPR_GQR0 + gqr];
++      const u32 half = load ? (gqr_now >> 16) : (gqr_now & 0xffff);
++      const u32 qtype = half & 7, qscale = (half >> 8) & 63;
++      e.PushSPR(SPR_GQR0 + gqr);
++      if (load)
 +      {
-+        push_type();  // float only
++        c.I32Const(16);
++        c.I32ShrU();
++      }
++      if (!s_psq_quant || qtype < 4)
++      {
++        c.I32Const(7);  // float only
++        c.I32And();
 +        c.BrIf(0);
 +      }
 +      else
 +      {
-+        // Integer types (4 u8, 5 u16, 6 s8, 7 s16) inline, like the
-+        // Interpreter's Helper_Dequantize / Helper_Quantize; types 1-3 are
-+        // reserved (Interpreter). The type and scale are read at run time.
-+        c.Block();  // $float
-+        push_type();
-+        c.I32Eqz();
-+        c.BrIf(0);  // float: the path below this block
-+        push_type();
-+        c.I32Const(4);
-+        c.I32LtU();
-+        c.BrIf(1);  // $slow
-+        // pushes &table[scale] for an element size of 1 << log2
-+        auto push_scale_addr = [&](const void* table, u32 log2) {
-+          e.PushSPR(SPR_GQR0 + gqr);
-+          c.I32Const(load ? 24 : 8);
-+          c.I32ShrU();
-+          c.I32Const(63);
-+          c.I32And();
-+          c.I32Const(static_cast<s32>(log2));
-+          c.I32Shl();
-+          c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(table)));
-+          c.I32Add();
-+        };
++        quant_only = true;
++        c.I32ConstU(0x3F07);  // same type and scale as at compile time
++        c.I32And();
++        c.I32ConstU(half & 0x3F07);
++        c.I32Ne();
++        c.BrIf(0);
++        const u32 bytes = (qtype & 1) ? 2 : 1;
++        const bool sgn = (qtype & 2) != 0;
++        const u32 total = w ? bytes : 2 * bytes;
 +        if (load)
 +        {
-+          // element at L_HOST + off (big-endian), (un)signed by type, times
-+          // 2^-scale, into `dst` as double bits
-+          auto dequant = [&](u32 bytes, u32 off, u32 dst) {
++          // element (big-endian, (un)signed) times 2^-scale: exact, as the
++          // Interpreter's float math
++          const double factor = s_psq_dequant[qscale];
++          auto dequant = [&](u32 off, u32 dst) {
 +            c.LocalGet(L_HOST);
-+            c.I32Load8U(off);
++            sgn ? c.I32Load8S(off) : c.I32Load8U(off);
 +            if (bytes == 2)
 +            {
 +              c.I32Const(8);
@@ -2555,51 +2549,36 @@ index 0000000000..7421e262b9
 +              c.I32Load8U(off + 1);
 +              c.I32Or();
 +            }
-+            c.LocalTee(L_T);
-+            bytes == 2 ? c.I32Extend16S() : c.I32Extend8S();
-+            c.LocalGet(L_T);
-+            push_type();
-+            c.I32Const(2);
-+            c.I32And();
-+            c.Select();  // signed types: the sign-extended value
 +            c.F64ConvertI32S();
-+            push_scale_addr(s_psq_dequant, 3);
-+            c.F64Load();
++            c.F64Const(factor);
 +            c.F64Mul();
 +            c.I64ReinterpretF64();
 +            c.LocalSet(dst);
 +          };
-+          push_type();
-+          c.I32Const(1);
-+          c.I32And();
-+          c.If();  // 16-bit elements
-+          e.Translate(w ? 2 : 4, false, 2);
-+          dequant(2, 0, L_X);
-+          if (!w)
-+            dequant(2, 2, L_X2);
-+          c.Else();  // 8-bit
-+          e.Translate(w ? 1 : 2, false, 2);
-+          dequant(1, 0, L_X);
-+          if (!w)
-+            dequant(1, 1, L_X2);
-+          c.End();
++          e.Translate(total, false, 0);
++          dequant(0, L_X);
 +          if (w)
 +          {
 +            c.I64Const(0x3FF0000000000000LL);  // 1.0
 +            c.LocalSet(L_X2);
++          }
++          else
++          {
++            dequant(bytes, L_X2);
 +          }
 +          e.StorePSBitsFromLocal(fd, 0, L_X);
 +          e.StorePSBitsFromLocal(fd, 1, L_X2);
 +        }
 +        else
 +        {
-+          // ScaleAndClamp: float(ps) * 2^scale (f32), clamped to the type's
-+          // range, truncated. NaN goes to the Interpreter.
-+          auto quant = [&](u32 half, u32 dst) {
-+            e.PushPS(fd, half);
++          // ScaleAndClamp: float(ps) * 2^scale (f32), clamped, truncated;
++          // NaN goes to the Interpreter
++          const float qf = s_psq_quant_scale[qscale];
++          const float lo = s_psq_min[qtype & 3], hi = s_psq_max[qtype & 3];
++          auto quant = [&](u32 h, u32 dst) {
++            e.PushPS(fd, h);
 +            c.F32DemoteF64();
-+            push_scale_addr(s_psq_quant_scale, 2);
-+            c.F32Load();
++            c.F32Const(qf);
 +            c.F32Mul();
 +            c.I32ReinterpretF32();
 +            c.LocalTee(L_T);
@@ -2607,26 +2586,12 @@ index 0000000000..7421e262b9
 +            c.I32And();
 +            c.I32ConstU(0x7f800000);
 +            c.I32GtU();
-+            c.BrIf(1);  // NaN: $slow
++            c.BrIf(0);  // NaN: $slow
 +            c.LocalGet(L_T);
 +            c.F32ReinterpretI32();
-+            push_type();
-+            c.I32Const(3);
-+            c.I32And();
-+            c.I32Const(2);
-+            c.I32Shl();
-+            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(s_psq_max)));
-+            c.I32Add();
-+            c.F32Load();
++            c.F32Const(hi);
 +            c.F32Min();
-+            push_type();
-+            c.I32Const(3);
-+            c.I32And();
-+            c.I32Const(2);
-+            c.I32Shl();
-+            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(s_psq_min)));
-+            c.I32Add();
-+            c.F32Load();
++            c.F32Const(lo);
 +            c.F32Max();
 +            c.I32TruncF32S();
 +            c.LocalSet(dst);
@@ -2634,24 +2599,18 @@ index 0000000000..7421e262b9
 +          quant(0, L_V);
 +          if (!w)
 +            quant(1, L_V2);
-+          auto storeq = [&](u32 bytes) {
-+            if (bytes == 1)
++          auto storeq = [&] {
++            for (u32 k = 0; k < (w ? 1u : 2u); k++)
 +            {
-+              c.LocalGet(L_HOST);
-+              c.LocalGet(L_V);
-+              c.I32Store8();
-+              if (!w)
++              const u32 v = k ? L_V2 : L_V;
++              if (bytes == 1)
 +              {
 +                c.LocalGet(L_HOST);
-+                c.LocalGet(L_V2);
-+                c.I32Store8(1);
++                c.LocalGet(v);
++                c.I32Store8(k);
 +              }
-+            }
-+            else
-+            {
-+              for (u32 k = 0; k < (w ? 1u : 2u); k++)
++              else
 +              {
-+                const u32 v = k ? L_V2 : L_V;
 +                c.LocalGet(L_HOST);
 +                c.LocalGet(v);
 +                c.I32Const(8);
@@ -2663,36 +2622,15 @@ index 0000000000..7421e262b9
 +              }
 +            }
 +          };
-+          for (u32 bytes = 2; bytes >= 1; bytes--)
++          if (!update)
 +          {
-+            if (bytes == 2)
-+            {
-+              push_type();
-+              c.I32Const(1);
-+              c.I32And();
-+              c.If();  // 16-bit elements
-+            }
-+            else
-+            {
-+              c.Else();  // 8-bit
-+            }
-+            const u32 total = w ? bytes : 2 * bytes;
-+            if (!update)
-+            {
-+              // gather pipe: If -> type If -> $float -> $slow -> $done
-+              e.GatherPipeBegin();
-+              storeq(bytes);
-+              e.GatherPipeEnd(total, 4);
-+            }
-+            e.Translate(total, true, 2);
-+            storeq(bytes);
++            e.GatherPipeBegin();
++            storeq();
++            e.GatherPipeEnd(total, 2);  // If -> $slow -> $done
 +          }
-+          c.End();
++          e.Translate(total, true, 0);
++          storeq();
 +        }
-+        if (update)
-+          e.SetGPRFromLocal(inst.RA, L_EA);
-+        c.Br(2);  // $done
-+        c.End();  // $float
 +      }
 +    }
 +    else
@@ -2703,6 +2641,8 @@ index 0000000000..7421e262b9
 +      c.I32And();
 +      c.BrIf(0);
 +    }
++    if (!quant_only)
++    {
 +    // store values, before translating (stfs may need the Interpreter)
 +    if (kind == Mem::STFS)
 +    {
@@ -2829,6 +2769,7 @@ index 0000000000..7421e262b9
 +        c.I32Store(4);
 +      }
 +      break;
++    }
 +    }
 +    if (update)
 +      e.SetGPRFromLocal(inst.RA, L_EA);

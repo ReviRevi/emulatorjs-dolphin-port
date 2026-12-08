@@ -906,3 +906,19 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   arithmetic is a tiny share; constants, masks, local/state moves and address
   checks dominate.
 - `test-content/transbench`: checksum `9bd1 bb6b` (JIT off, on).
+
+## psq compiled for the GQR in use (2026-12-07)
+- The inline quantized psq_l/psq_st (previous pass) read the GQR at run time
+  and emitted all four integer formats plus the float path in every psq:
+  ~1.1 KB of wasm each, and float-type psq (the common case) got ~3% slower
+  (fpbench).
+- Now the JIT reads the GQR when the block is compiled and emits only that
+  format, with the type and scale as constants, behind a single compare
+  (type+scale bits unchanged) that falls back to the Interpreter if the game
+  has changed the GQR since. Float-type GQRs get exactly the code from before
+  the quantized pass; integer types (u8/u16/s8/s16) get only their own load or
+  store path, no table lookups.
+- Checksums unchanged: fpbench `c056 bd4f`, psqtest `f6cd 5bc8` (single and
+  dual core), transbench `9bd1 bb6b`. fpbench rate, dual core, medians of 3:
+  6742 (quant on) vs 6878 it/s (off): within run-to-run noise (6483-7273),
+  as expected now that the float-type code is identical.
