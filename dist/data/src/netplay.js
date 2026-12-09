@@ -1938,9 +1938,18 @@ export class Netplay {
 
             this.previousPlayers = users;
             this.players = users;
+            const present = new Set(Object.values(users || {}).map((u) => u && u.socketId));
             if (this.guestSlots) {
-                const present = new Set(Object.values(users || {}).map((u) => u && u.socketId));
                 for (const sid of Object.keys(this.guestSlots)) if (!present.has(sid)) delete this.guestSlots[sid];
+            }
+            // Connections to players who have left (an earlier attempt to
+            // join, a reload): close them, they'd never connect.
+            if (this.owner) {
+                for (const sid of Object.keys(this.peerConnections || {})) {
+                    if (present.has(sid)) continue;
+                    try { this.peerConnections[sid].pc.close(); } catch (e) {}
+                    delete this.peerConnections[sid];
+                }
             }
             this.emu.callEvent("netplay", { type: "players", players: users });
             this.updatePlayersTable();

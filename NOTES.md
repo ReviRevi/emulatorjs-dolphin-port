@@ -1193,3 +1193,6 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
 - diagnostics() also gives the other side's candidate types, "host(mdns)"
   (a hidden .local address) vs "host(ip)", and connection checks sent /
   answered / failed routes, for "no path" cases.
+- Host kept a peer connection for every guest that ever tried to join (each
+  attempt is a new socket id): they sat at new/new forever. Closed when the
+  player list no longer has that socket.
