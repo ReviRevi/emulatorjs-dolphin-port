@@ -1766,9 +1766,10 @@ class EmulatorJS {
                     }
                 } else if (e.type === "buttonvalue") {
                     // L2 / R2 bound to an analog trigger: also send how far it's
-                    // pulled (inputs 24 / 25), read by cores as analog L2 / R2.
+                    // pulled (inputs 30 / 31; 24-29 are hotkeys), read by cores
+                    // as analog L2 / R2.
                     if ((j === 12 || j === 13) && (controlValue === e.label || controlValue === e.index)) {
-                        this.gameManager.simulateInput(i, 24 + j - 12, Math.round(0x7fff * e.value));
+                        this.gameManager.simulateInput(i, 30 + j - 12, Math.round(0x7fff * e.value));
                     }
                 } else if (e.type === "axischanged") {
                     if (typeof controlValue === "string" && controlValue.split(":")[0] === e.axis) {

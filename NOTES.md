@@ -1118,3 +1118,17 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   / 1.0 / 0 -> simulate_input(0, 24, 9830 / 22937 / 32767 / 0) plus the
   digital L2. Not verifiable here on the core end (no input test program):
   check in a game.
+- Bug, found in Sunshine (half press still a full press): EmulatorJS's
+  `GameManager.simulateInput` treats inputs 24-29 as hotkeys (24 quick save,
+  25 quick load, ...) and never passes them to the core. The test above hooked
+  that function, so it saw 24 going in. Moved to inputs 30 / 31 (keymap and
+  `ejs_value` in emulatorjs_input.c, `30 + j - 12` in emulator.js); test now
+  hooks `gameManager.functions.simulateInput` (the call into the core):
+  9830 / 22937 / 32767 / 0 on input 30.
+- Also: EmulatorJS caches the core in IndexedDB by URL, `cores/<file>?v=
+  <buildStart>`, for 5 days when the server sends no max-age (nginx sends
+  `no-cache`). buildStart is `dist/data/cores/reports/dolphin.json`, which
+  hadn't changed since 7e24558, so a browser could keep an older core for
+  days after the site updated. Commit `reports/dolphin.json` with every core
+  (scripts/build.sh writes it); the website's Dockerfile now also sets it from
+  the core's hash.

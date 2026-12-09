@@ -54,15 +54,15 @@ index 3c05ecf138..f0cacecc21 100755
  needsAsync=("mupen64plus_next" "dosbox_pure" "ppsspp" "azahar" "bsnes" "bluemsx" "scummvm")
  
 diff --git a/input/drivers/emulatorjs_input.c b/input/drivers/emulatorjs_input.c
-index 564fee5158..6d55114627 100644
+index 564fee5158..0490252d7c 100644
 --- a/input/drivers/emulatorjs_input.c
 +++ b/input/drivers/emulatorjs_input.c
 @@ -656,6 +656,8 @@ static struct rwebinput_code_to_key keymap[] =
     { 21, 0, 0, 0, 0 }, //R STICK LEFT
     { 22, 0, 0, 0, 0 }, //R STICK DOWN
     { 23, 0, 0, 0, 0 }, //R STICK UP
-+   { 24, 0, 0, 0, 0 }, //L2 analog (0..0x7fff)
-+   { 25, 0, 0, 0, 0 }, //R2 analog (0..0x7fff)
++   { 30, 0, 0, 0, 0 }, //L2 analog (0..0x7fff); 24-29 are EJS hotkeys
++   { 31, 0, 0, 0, 0 }, //R2 analog (0..0x7fff)
  };
  
  void simulate_input(int user, int key, int down)
@@ -89,14 +89,14 @@ index 564fee5158..6d55114627 100644
           }
           break;
        case RETRO_DEVICE_ANALOG:
-+         /* Analog L2 / R2 from the page's gamepad (simulate_input 24 / 25);
++         /* Analog L2 / R2 from the page's gamepad (simulate_input 30 / 31);
 +          * 0 leaves it to the digital button. */
 +         if (idx == RETRO_DEVICE_INDEX_ANALOG_BUTTON)
 +         {
 +            if (id == RETRO_DEVICE_ID_JOYPAD_L2)
-+               return (int16_t)ejs_value(port, 24);
++               return (int16_t)ejs_value(port, 30);
 +            if (id == RETRO_DEVICE_ID_JOYPAD_R2)
-+               return (int16_t)ejs_value(port, 25);
++               return (int16_t)ejs_value(port, 31);
 +            return 0;
 +         }
           if (binds[port])
