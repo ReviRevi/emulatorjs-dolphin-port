@@ -996,12 +996,13 @@ export class Netplay {
 
             // Connection timeout fallback
             this.connectionTimeout = setTimeout(() => {
-                if (!this.webRtcReady && !this._gotVideoEver) {
+                if (!this._gotVideoEver) {
+                    const linked = Object.values(this.peerConnections || {}).some((d) => d && d.pc && d.pc.connectionState === "connected");
                     this.emu.frontend.displayMessage("Connection failed", 5000, undefined, "error");
-                    this.emu.callEvent("netplay", { type: "failed" });
+                    this.emu.callEvent("netplay", { type: "failed", reason: linked ? "no-video" : "network" });
                     this.leaveRoom();
                 }
-            }, 15000);
+            }, 25000);
 
             this.emu.frontend.elements.parent.focus();
         } else {
@@ -1200,7 +1201,6 @@ export class Netplay {
         pc.onconnectionstatechange = () => {
             if (pc.connectionState === "connected") {
                 this.webRtcReady = true;
-                clearTimeout(this.connectionTimeout);
                 if (this.peerConnections[peerId]) this.peerConnections[peerId].usingRelay = usingRelay;
                 if (this._dcTimer) { clearTimeout(this._dcTimer); this._dcTimer = null; }
                 return;
@@ -1264,11 +1264,9 @@ export class Netplay {
 
             if (t.kind === "video") {
                 gotStream = true;
-                if (!this._gotVideoEver) this.emu.callEvent("netplay", { type: "video" });
-                this._gotVideoEver = true;
                 clearTimeout(streamTimeout);
-                clearTimeout(this.connectionTimeout);
-                this.webRtcReady = true;
+                // The track arrives with the host's offer, before any network
+                // path works: connected only once a frame decodes (below).
 
                 // Minimize the receiver-side jitter buffer. Default is ~200ms+,
                 // which adds perceived input lag. 0 tells the browser to target
@@ -1285,6 +1283,13 @@ export class Netplay {
                     this.video.playsInline = true;
                     this.video.style.display = "none";
                 }
+                this.video.onloadeddata = () => {
+                    if (this._gotVideoEver) return;
+                    this._gotVideoEver = true;
+                    this.webRtcReady = true;
+                    clearTimeout(this.connectionTimeout);
+                    this.emu.callEvent("netplay", { type: "video" });
+                };
                 this.video.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([t]);
                 this.monitorVideoFrames(t);
                 this.video.play().catch(() => {});
@@ -1629,6 +1634,41 @@ export class Netplay {
     }
     rooms() {
         return this.getOpenRooms();
+    }
+
+    /**
+     * Per peer: { peer, state, ice, local, remote (candidate types of the
+     * path in use: host / srflx / prflx / relay), gathered (types this side
+     * found), framesIn/Out, fpsIn/Out, bytesIn/Out, w, h }.
+     */
+    async diagnostics() {
+        const out = [];
+        for (const [peer, d] of Object.entries(this.peerConnections || {})) {
+            const pc = d && d.pc;
+            if (!pc) continue;
+            const r = { peer, state: pc.connectionState, ice: pc.iceConnectionState, local: null, remote: null, gathered: [] };
+            try {
+                const stats = await pc.getStats();
+                const byId = new Map();
+                stats.forEach((x) => byId.set(x.id, x));
+                let pair = null;
+                const types = new Set();
+                stats.forEach((x) => {
+                    if (x.type === "transport" && x.selectedCandidatePairId) pair = byId.get(x.selectedCandidatePairId) || pair;
+                    if (x.type === "local-candidate" && x.candidateType) types.add(x.candidateType);
+                    if (x.type === "inbound-rtp" && x.kind === "video") Object.assign(r, { framesIn: x.framesDecoded, fpsIn: x.framesPerSecond, bytesIn: x.bytesReceived, w: x.frameWidth, h: x.frameHeight });
+                    if (x.type === "outbound-rtp" && x.kind === "video") Object.assign(r, { framesOut: x.framesEncoded, fpsOut: x.framesPerSecond, bytesOut: x.bytesSent, w: x.frameWidth, h: x.frameHeight });
+                });
+                if (!pair) stats.forEach((x) => { if (x.type === "candidate-pair" && x.nominated && x.state === "succeeded") pair = x; });
+                if (pair) {
+                    r.local = byId.get(pair.localCandidateId)?.candidateType || null;
+                    r.remote = byId.get(pair.remoteCandidateId)?.candidateType || null;
+                }
+                r.gathered = [...types];
+            } catch (e) {}
+            out.push(r);
+        }
+        return out;
     }
 
     /** Host: the controller port (1-3) of the guest on this connection */

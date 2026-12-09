@@ -1171,3 +1171,18 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   two browsers): host from the online panel, the other sees them on the
   same game and joins; the guest's cube shows the host's game (host holds
   Right+L: the guest's screen turns the matching colour, 3/3 runs).
+
+### Netplay: real-world black screens (2026-12-09)
+- N64 (Pokémon Stadium): many games draw with alpha 0. A WebGL canvas with
+  alpha captures those pixels as black (checked: clear to (1, .5, 0, 0)
+  captures as black with alpha, orange without). The site makes the
+  emulator's WebGL canvas opaque (player.html; GameCube's WebGPU canvas was
+  already `alphaMode: 'opaque'`).
+- Guests still black on SNES across the internet: EmulatorJS called the
+  connection made as soon as the host's offer arrived (ontrack fires before
+  any network path works), so a failed connection showed a black canvas
+  forever. Now: "video" only once a frame decodes; no frame in 25 s ->
+  "failed" with reason network (no path) or no-video (a path, no picture).
+- `netplay.diagnostics()`: per peer connection state, the candidate types of
+  the path in use (host / srflx / relay) and the types found, frames, bytes.
+  The site shows it in the stats overlay (` key) and the online panel.
