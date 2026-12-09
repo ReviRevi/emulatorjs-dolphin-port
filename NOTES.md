@@ -1162,6 +1162,11 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
 - Same random order bit the host: its own presses went out as whatever
   index it had in that list (sometimes player 2). The host is now always
   player 1 (getUserIndex).
+- The netplay server is now built into the arcade service
+  (ReviRevi/arcade-service, src/netplay.js: same socket.io protocol,
+  approved players only, names from accounts), at
+  `EJS_netplayUrl = origin + "/arcade/api/netplay"`. A refused connection
+  (not signed in) now also comes as a `netplay` error event.
 - Site test (jaredlytle.dev's arcade built locally, mocked arcade service,
   two browsers): host from the online panel, the other sees them on the
   same game and joins; the guest's cube shows the host's game (host holds

@@ -1859,7 +1859,10 @@ export class Netplay {
         this.socket = base ? io(new URL(this.url, window.location.href).origin, { path: base + "/socket.io" }) : io(this.url);
 
         this.socket.on("connect", () => { this.bindChatUI(); cb(); });
-        this.socket.on("connect_error", (e) => { this.emu.frontend.displayMessage("Connect error: " + e.message, 5000); });
+        this.socket.on("connect_error", (e) => {
+            this.emu.frontend.displayMessage("Connect error: " + e.message, 5000);
+            this.emu.callEvent("netplay", { type: "error", message: e.message });
+        });
         this.socket.on("disconnect", () => { this.leaveRoom(); });
 
         // Handle player list updates

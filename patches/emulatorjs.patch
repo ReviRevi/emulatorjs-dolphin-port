@@ -208,7 +208,7 @@ index 8b42485..acabe16 100644
                          if (pressed2) {
                              this.dispatchEvent('buttondown', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), gamepadIndex: gamepad.index});
 diff --git a/data/src/netplay.js b/data/src/netplay.js
-index af46759..6d0c80b 100644
+index af46759..d5777ed 100644
 --- a/data/src/netplay.js
 +++ b/data/src/netplay.js
 @@ -408,6 +408,9 @@ export class Netplay {
@@ -339,7 +339,7 @@ index af46759..6d0c80b 100644
          });
          return fetch(this.url + "/list?" + params.toString())
              .then((res) => res.text())
-@@ -1791,7 +1851,12 @@ export class Netplay {
+@@ -1791,10 +1851,18 @@ export class Netplay {
          if (!this.url) { this.emu.frontend.displayMessage("Network error", 5000); return; }
  
          this.previousPlayers = {};
@@ -352,8 +352,15 @@ index af46759..6d0c80b 100644
 +        this.socket = base ? io(new URL(this.url, window.location.href).origin, { path: base + "/socket.io" }) : io(this.url);
  
          this.socket.on("connect", () => { this.bindChatUI(); cb(); });
-         this.socket.on("connect_error", (e) => { this.emu.frontend.displayMessage("Connect error: " + e.message, 5000); });
-@@ -1814,6 +1879,11 @@ export class Netplay {
+-        this.socket.on("connect_error", (e) => { this.emu.frontend.displayMessage("Connect error: " + e.message, 5000); });
++        this.socket.on("connect_error", (e) => {
++            this.emu.frontend.displayMessage("Connect error: " + e.message, 5000);
++            this.emu.callEvent("netplay", { type: "error", message: e.message });
++        });
+         this.socket.on("disconnect", () => { this.leaveRoom(); });
+ 
+         // Handle player list updates
+@@ -1814,6 +1882,11 @@ export class Netplay {
  
              this.previousPlayers = users;
              this.players = users;
@@ -365,7 +372,7 @@ index af46759..6d0c80b 100644
              this.updatePlayersTable();
              this.chatRefreshRecipients();
  
-@@ -1942,7 +2012,7 @@ export class Netplay {
+@@ -1942,7 +2015,7 @@ export class Netplay {
          this.maxPlayers = mp;
          this.extra = {
              domain: window.location.host,
@@ -374,7 +381,7 @@ index af46759..6d0c80b 100644
              room_name: rn,
              player_name: this.name,
              userid: this.playerID,
-@@ -1953,7 +2023,7 @@ export class Netplay {
+@@ -1953,7 +2026,7 @@ export class Netplay {
  
          this.startSocketIO(() => {
              this.socket.emit("open-room", { extra: this.extra, maxPlayers: mp, password: pw }, (e) => {
@@ -383,7 +390,7 @@ index af46759..6d0c80b 100644
                  this.roomJoined(true, rn, pw, sid);
              });
          });
-@@ -1970,7 +2040,7 @@ export class Netplay {
+@@ -1970,7 +2043,7 @@ export class Netplay {
          this.maxPlayers = mp;
          this.extra = {
              domain: window.location.host,
@@ -392,7 +399,7 @@ index af46759..6d0c80b 100644
              room_name: rn,
              player_name: this.name,
              userid: this.playerID,
-@@ -1981,7 +2051,11 @@ export class Netplay {
+@@ -1981,7 +2054,11 @@ export class Netplay {
  
          this.startSocketIO(() => {
              this.socket.emit("join-room", { extra: this.extra, password: pw }, (e, u) => {
