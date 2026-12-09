@@ -1132,3 +1132,30 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   days after the site updated. Commit `reports/dolphin.json` with every core
   (scripts/build.sh writes it); the website's Dockerfile now also sets it from
   the core's hash.
+
+## Netplay (2026-12-08, `netplay` branch)
+- This EmulatorJS's netplay: the host runs the game and streams its canvas
+  (captureStream(30), ~1.8 Mbps) and audio to the guests over WebRTC; guests'
+  emulators are paused, their presses go back over a WebRTC data channel.
+  The netplay server (EmulatorJS-Netplay, rust branch) only lists rooms per
+  domain + game id and relays the WebRTC setup (socket.io).
+- Changes in netplay.js:
+  - A server under a path (`EJS_netplayUrl = origin + "/netplay"`): socket.io
+    goes to `<path>/socket.io` (io() took the path for a namespace).
+  - Rooms keyed by `EJS_netplayGameId` (settable at runtime on the window)
+    before `EJS_gameID`, which also keys the settings in localStorage.
+  - `netplay.host() / join() / leave() / rooms()` for pages with their own UI
+    (the menu is hidden behind the cube on jaredlytle.dev), and `netplay`
+    events on the emulator: joined / video / players / left / failed / error.
+  - Bug: guests numbered themselves by their place in the server's player
+    list, a Rust HashMap (random order), so a guest could drive player 1. The
+    host now assigns ports per connection (2, 3, 4 in connect order).
+  - Bug: guest presses went over the data channel and again through the
+    server; the server's copy lands late, after the release: ghost presses.
+    The server path is now only used while no data channel is open.
+- Tested headless (two browser contexts, local server behind a /netplay
+  proxy, a 512-byte GBA test ROM showing KEYINPUT as the backdrop colour on
+  mGBA): room listed, joined, guest gets 1280x720 video with the right
+  colour, guest's A arrives at the host once each as player 2.
+- Gotcha found: a canvas with zero height captures no frames (my test page);
+  the site's emulator iframe has a real size, fine.

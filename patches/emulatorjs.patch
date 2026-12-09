@@ -207,3 +207,191 @@ index 8b42485..acabe16 100644
                      if (pressed !== pressed2) {
                          if (pressed2) {
                              this.dispatchEvent('buttondown', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), gamepadIndex: gamepad.index});
+diff --git a/data/src/netplay.js b/data/src/netplay.js
+index af46759..bca904e 100644
+--- a/data/src/netplay.js
++++ b/data/src/netplay.js
+@@ -883,6 +883,8 @@ export class Netplay {
+     /** Handle successful room join for both host and guest */
+     roomJoined(isOwner, roomName, password, roomId) {
+         this._log(isOwner ? "HOST" : "GUEST", "Room joined: " + roomName);
++        this.roomId = roomId;
++        this.emu.callEvent("netplay", { type: "joined", owner: isOwner, roomId, roomName });
+ 
+         // Once in a room the room list is no longer relevant.
+         if (this.updateList) this.updateList.stop();
+@@ -993,6 +995,7 @@ export class Netplay {
+             this.connectionTimeout = setTimeout(() => {
+                 if (!this.webRtcReady && !this._gotVideoEver) {
+                     this.emu.frontend.displayMessage("Connection failed", 5000, undefined, "error");
++                    this.emu.callEvent("netplay", { type: "failed" });
+                     this.leaveRoom();
+                 }
+             }, 15000);
+@@ -1116,11 +1119,16 @@ export class Netplay {
+                     this.leaveRoom();
+                     return;
+                 }
++                // The guest's own idea of its player number comes from the
++                // order of the server's player list, which isn't stable: the
++                // host hands out the controller ports instead (2, 3, 4 in the
++                // order guests connect).
++                const player = this.slotFor(peerId);
+                 const f = this.currentFrame || 0;
+                 this.inputsData[f] = this.inputsData[f] || [];
+-                this.inputsData[f].push({ frame: f, connected_input: [d.player, d.index, d.value] });
++                this.inputsData[f].push({ frame: f, connected_input: [player, d.index, d.value] });
+                 if (this.emu.gameManager && this.emu.gameManager.functions && this.emu.gameManager.functions.simulateInput) {
+-                    this.emu.gameManager.functions.simulateInput(d.player, d.index, d.value);
++                    this.emu.gameManager.functions.simulateInput(player, d.index, d.value);
+                 }
+             };
+         } else {
+@@ -1253,6 +1261,7 @@ export class Netplay {
+ 
+             if (t.kind === "video") {
+                 gotStream = true;
++                if (!this._gotVideoEver) this.emu.callEvent("netplay", { type: "video" });
+                 this._gotVideoEver = true;
+                 clearTimeout(streamTimeout);
+                 clearTimeout(this.connectionTimeout);
+@@ -1446,6 +1455,8 @@ export class Netplay {
+ 
+         if (this._leaving) return;
+         this._leaving = true;
++        this.guestSlots = null;
++        this.emu.callEvent("netplay", { type: "left" });
+ 
+         this.updateNetplayUI(false);
+         clearTimeout(this.connectionTimeout);
+@@ -1585,16 +1596,62 @@ export class Netplay {
+             this.emu.gameManager.functions.simulateInput(pidx, index, value);
+         } else {
+             this.emu.gameManager.functions.simulateInput(pidx, index, value);
+-            this.sendMessage({ "sync-control": [{ frame: f + 20, connected_input: [pidx, index, value] }] });
++            // That goes over the data channel when it's open; the server is
++            // the fallback only (both would apply the press twice, the
++            // server's copy late, after a release: ghost presses).
++            const open = Object.values(this.peerConnections || {}).some((pc) => pc && pc.dataChannel && pc.dataChannel.readyState === "open");
++            if (!open) this.sendMessage({ "sync-control": [{ frame: f + 20, connected_input: [pidx, index, value] }] });
+         }
+     }
+ 
++    /**
++     * For pages that drive netplay themselves instead of the menu (the menu
++     * can be hidden). Progress comes as "netplay" events on the emulator:
++     * joined / video / players / left / failed / error.
++     */
++    host(roomName, maxPlayers, password) {
++        this.quietErrors = true;
++        if (!this.updateList) this.defineNetplayFunctions();
++        if (this.emu.isNetplay) this.leaveRoom();
++        this.openRoom(roomName, maxPlayers || 2, password || "");
++    }
++    join(roomId, roomName, maxPlayers, password) {
++        this.quietErrors = true;
++        if (!this.updateList) this.defineNetplayFunctions();
++        if (this.emu.isNetplay) this.leaveRoom();
++        this.joinRoom(roomId, roomName || "", maxPlayers || 2, password || "");
++    }
++    leave() {
++        if (this.emu.isNetplay) this.leaveRoom();
++    }
++    rooms() {
++        return this.getOpenRooms();
++    }
++
++    /** Host: the controller port (1-3) of the guest on this connection */
++    slotFor(peerId) {
++        if (!this.guestSlots) this.guestSlots = {};
++        if (!(peerId in this.guestSlots)) {
++            const used = new Set(Object.values(this.guestSlots));
++            let slot = 1;
++            while (used.has(slot) && slot < 3) slot++;
++            this.guestSlots[peerId] = slot;
++        }
++        return this.guestSlots[peerId];
++    }
++
++    /** The id rooms are listed under: EJS_netplayGameId, else EJS_gameID */
++    gameKey() {
++        const c = this.emu.config;
++        return c.netplayGameId || window.EJS_netplayGameId || c.gameId;
++    }
++
+     /** Fetch available rooms from server */
+     getOpenRooms() {
+         if (!this.url) return Promise.resolve({});
+         const params = new URLSearchParams({
+             domain: window.location.host,
+-            game_id: this.emu.config.gameId
++            game_id: this.gameKey()
+         });
+         return fetch(this.url + "/list?" + params.toString())
+             .then((res) => res.text())
+@@ -1791,7 +1848,12 @@ export class Netplay {
+         if (!this.url) { this.emu.frontend.displayMessage("Network error", 5000); return; }
+ 
+         this.previousPlayers = {};
+-        this.socket = io(this.url);
++        // A server under a path (https://host/netplay) keeps socket.io under
++        // that path too (/netplay/socket.io), instead of io() taking the path
++        // for a namespace.
++        let base = "";
++        try { base = new URL(this.url, window.location.href).pathname.replace(/\/+$/, ""); } catch (e) {}
++        this.socket = base ? io(new URL(this.url, window.location.href).origin, { path: base + "/socket.io" }) : io(this.url);
+ 
+         this.socket.on("connect", () => { this.bindChatUI(); cb(); });
+         this.socket.on("connect_error", (e) => { this.emu.frontend.displayMessage("Connect error: " + e.message, 5000); });
+@@ -1814,6 +1876,11 @@ export class Netplay {
+ 
+             this.previousPlayers = users;
+             this.players = users;
++            if (this.guestSlots) {
++                const present = new Set(Object.values(users || {}).map((u) => u && u.socketId));
++                for (const sid of Object.keys(this.guestSlots)) if (!present.has(sid)) delete this.guestSlots[sid];
++            }
++            this.emu.callEvent("netplay", { type: "players", players: users });
+             this.updatePlayersTable();
+             this.chatRefreshRecipients();
+ 
+@@ -1942,7 +2009,7 @@ export class Netplay {
+         this.maxPlayers = mp;
+         this.extra = {
+             domain: window.location.host,
+-            game_id: this.emu.config.gameId,
++            game_id: this.gameKey(),
+             room_name: rn,
+             player_name: this.name,
+             userid: this.playerID,
+@@ -1953,7 +2020,7 @@ export class Netplay {
+ 
+         this.startSocketIO(() => {
+             this.socket.emit("open-room", { extra: this.extra, maxPlayers: mp, password: pw }, (e) => {
+-                if (e) { this.emu.frontend.displayMessage("Room error: " + e, 5000); return; }
++                if (e) { this.emu.frontend.displayMessage("Room error: " + e, 5000); this.emu.callEvent("netplay", { type: "error", message: String(e) }); return; }
+                 this.roomJoined(true, rn, pw, sid);
+             });
+         });
+@@ -1970,7 +2037,7 @@ export class Netplay {
+         this.maxPlayers = mp;
+         this.extra = {
+             domain: window.location.host,
+-            game_id: this.emu.config.gameId,
++            game_id: this.gameKey(),
+             room_name: rn,
+             player_name: this.name,
+             userid: this.playerID,
+@@ -1981,7 +2048,11 @@ export class Netplay {
+ 
+         this.startSocketIO(() => {
+             this.socket.emit("join-room", { extra: this.extra, password: pw }, (e, u) => {
+-                if (e) { this.showJoinErrorDialog(sid, rn, mp, e, !!pw); return; }
++                if (e) {
++                    this.emu.callEvent("netplay", { type: "error", message: String(e) });
++                    if (!this.quietErrors) this.showJoinErrorDialog(sid, rn, mp, e, !!pw);
++                    return;
++                }
+                 this.players = u;
+                 this.roomJoined(false, rn, pw, sid);
+             });
