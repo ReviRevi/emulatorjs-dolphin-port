@@ -1186,3 +1186,10 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
 - `netplay.diagnostics()`: per peer connection state, the candidate types of
   the path in use (host / srflx / relay) and the types found, frames, bytes.
   The site shows it in the stats overlay (` key) and the online panel.
+- Regression from the above: the "video" event waited for the video
+  element's loadeddata, which didn't fire in real use, so after 25 s a
+  working stream was cut off as "no picture". Now the first frame the draw
+  loop actually draws marks it connected. Tested 35 s.
+- diagnostics() also gives the other side's candidate types, "host(mdns)"
+  (a hidden .local address) vs "host(ip)", and connection checks sent /
+  answered / failed routes, for "no path" cases.

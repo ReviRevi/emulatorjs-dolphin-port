@@ -1027,6 +1027,14 @@ export class Netplay {
             if (!running || !this.emu.isNetplay || this.owner || !canvas.parentNode) return;
 
             if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+                // The first picture: connected (loadeddata isn't reliable for
+                // a stream that started on another element or before playing).
+                if (!this._gotVideoEver) {
+                    this._gotVideoEver = true;
+                    this.webRtcReady = true;
+                    clearTimeout(this.connectionTimeout);
+                    this.emu.callEvent("netplay", { type: "video" });
+                }
                 const vw = video.videoWidth;
                 const vh = video.videoHeight;
                 
@@ -1283,13 +1291,6 @@ export class Netplay {
                     this.video.playsInline = true;
                     this.video.style.display = "none";
                 }
-                this.video.onloadeddata = () => {
-                    if (this._gotVideoEver) return;
-                    this._gotVideoEver = true;
-                    this.webRtcReady = true;
-                    clearTimeout(this.connectionTimeout);
-                    this.emu.callEvent("netplay", { type: "video" });
-                };
                 this.video.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([t]);
                 this.monitorVideoFrames(t);
                 this.video.play().catch(() => {});
@@ -1653,9 +1654,22 @@ export class Netplay {
                 stats.forEach((x) => byId.set(x.id, x));
                 let pair = null;
                 const types = new Set();
+                const remoteTypes = new Set();
+                const checks = { pairs: 0, failed: 0, sent: 0, answered: 0 };
+                // How a candidate looks: its type, "host(mdns)" for a hidden
+                // local address (a random .local name the other side must look
+                // up), "host(ip)" for a plain local IP.
+                const label = (c) => c.candidateType === "host" ? ((c.address || c.ip || "").endsWith(".local") ? "host(mdns)" : "host(ip)") : c.candidateType;
                 stats.forEach((x) => {
                     if (x.type === "transport" && x.selectedCandidatePairId) pair = byId.get(x.selectedCandidatePairId) || pair;
-                    if (x.type === "local-candidate" && x.candidateType) types.add(x.candidateType);
+                    if (x.type === "local-candidate" && x.candidateType) types.add(label(x));
+                    if (x.type === "remote-candidate" && x.candidateType) remoteTypes.add(label(x));
+                    if (x.type === "candidate-pair") {
+                        checks.pairs++;
+                        if (x.state === "failed") checks.failed++;
+                        checks.sent += x.requestsSent || 0;
+                        checks.answered += x.responsesReceived || 0;
+                    }
                     if (x.type === "inbound-rtp" && x.kind === "video") Object.assign(r, { framesIn: x.framesDecoded, fpsIn: x.framesPerSecond, bytesIn: x.bytesReceived, w: x.frameWidth, h: x.frameHeight });
                     if (x.type === "outbound-rtp" && x.kind === "video") Object.assign(r, { framesOut: x.framesEncoded, fpsOut: x.framesPerSecond, bytesOut: x.bytesSent, w: x.frameWidth, h: x.frameHeight });
                 });
@@ -1665,6 +1679,8 @@ export class Netplay {
                     r.remote = byId.get(pair.remoteCandidateId)?.candidateType || null;
                 }
                 r.gathered = [...types];
+                r.remoteGathered = [...remoteTypes];
+                r.checks = checks;
             } catch (e) {}
             out.push(r);
         }
