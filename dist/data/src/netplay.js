@@ -408,6 +408,9 @@ export class Netplay {
 
     /** Get current player's index in the player list */
     getUserIndex() {
+        // The host is always player 1 (its guests get their ports from it,
+        // see slotFor); the server's player list order is random.
+        if (this.owner) return 0;
         if (!this.emu.isNetplay || !this.players || !this.playerID) return 0;
         const idx = Object.keys(this.players).indexOf(this.playerID);
         return idx === -1 ? 0 : idx;

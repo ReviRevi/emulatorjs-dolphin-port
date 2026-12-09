@@ -1159,3 +1159,10 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   colour, guest's A arrives at the host once each as player 2.
 - Gotcha found: a canvas with zero height captures no frames (my test page);
   the site's emulator iframe has a real size, fine.
+- Same random order bit the host: its own presses went out as whatever
+  index it had in that list (sometimes player 2). The host is now always
+  player 1 (getUserIndex).
+- Site test (jaredlytle.dev's arcade built locally, mocked arcade service,
+  two browsers): host from the online panel, the other sees them on the
+  same game and joins; the guest's cube shows the host's game (host holds
+  Right+L: the guest's screen turns the matching colour, 3/3 runs).
