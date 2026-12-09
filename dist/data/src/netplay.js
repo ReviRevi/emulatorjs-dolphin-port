@@ -984,6 +984,7 @@ export class Netplay {
                     for (const key in pcs) {
                         if (pcs[key] && pcs[key].dataChannel && pcs[key].dataChannel.readyState === "open") {
                             pcs[key].dataChannel.send(JSON.stringify({ player: pidx, index, value }));
+                            pcs[key].inputs = (pcs[key].inputs || 0) + 1; // for diagnostics()
                         }
                     }
                 };
@@ -1136,6 +1137,7 @@ export class Netplay {
                 // host hands out the controller ports instead (2, 3, 4 in the
                 // order guests connect).
                 const player = this.slotFor(peerId);
+                if (this.peerConnections[peerId]) this.peerConnections[peerId].inputs = (this.peerConnections[peerId].inputs || 0) + 1;
                 const f = this.currentFrame || 0;
                 this.inputsData[f] = this.inputsData[f] || [];
                 this.inputsData[f].push({ frame: f, connected_input: [player, d.index, d.value] });
@@ -1647,7 +1649,8 @@ export class Netplay {
         for (const [peer, d] of Object.entries(this.peerConnections || {})) {
             const pc = d && d.pc;
             if (!pc) continue;
-            const r = { peer, state: pc.connectionState, ice: pc.iceConnectionState, local: null, remote: null, gathered: [] };
+            // inputs: button changes sent (guest) / received (host) on this connection's data channel
+            const r = { peer, state: pc.connectionState, ice: pc.iceConnectionState, local: null, remote: null, gathered: [], inputs: d.inputs || 0, channel: d.dataChannel ? d.dataChannel.readyState : "none", port: this.owner ? this.slotFor(peer) + 1 : null };
             try {
                 const stats = await pc.getStats();
                 const byId = new Map();

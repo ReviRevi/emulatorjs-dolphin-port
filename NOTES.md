@@ -1196,3 +1196,4 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
 - Host kept a peer connection for every guest that ever tried to join (each
   attempt is a new socket id): they sat at new/new forever. Closed when the
   player list no longer has that socket.
+- diagnostics() also counts button changes per connection (sent by the guest, received by the host, with the host's port for that guest) and the data channel's state.
