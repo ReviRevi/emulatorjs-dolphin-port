@@ -1198,3 +1198,31 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   player list no longer has that socket.
 - diagnostics() also counts button changes per connection (sent by the guest, received by the host, with the host's port for that guest) and the data channel's state.
 - Stream quality: capture at 60 fps (was 30), ceilings 5 Mbps direct / 1.5 Mbps relayed (were 1.8-2.5 / 0.9), degradationPreference balanced (was maintain-framerate, which gave up all sharpness first). WebRTC's congestion control goes lower by itself on weak connections.
+
+## Parked idea: whole functions compiled ahead (2026-12-09, not built)
+
+Static recompilation (N64: Recompiled, XenonRecomp / Unleashed Recompiled,
+the GameCube recompilers gcrecomp, DolRecomp, NWiiRecomp) translates a game's
+whole program ahead of time. Done in full it takes hand work per game (function
+boundaries, jump tables, a runtime replacing the console). The generic part
+for this port is a hybrid that keeps Dolphin underneath (as ReXGlue keeps
+Xenia, with its JIT swapped for ahead-of-time code):
+
+- Compile whole functions of the game's main program into one WebAssembly
+  function each: registers in locals, loops and branches inside the function
+  as real control flow, no dispatcher trip between its blocks. Either the
+  first time a function gets hot, or by scanning the DOL at first boot; cache
+  the result per game (IndexedDB) so later runs skip the warm-up.
+- Anything uncertain falls back to the current JIT: unclear boundaries or jump
+  tables, code loaded later (RELs), code that changes (the icbi invalidation
+  the JIT already handles drops the compiled function too), indirect branches
+  (through the normal block lookup).
+- Needs downcount / exception checks at loop back-edges inside a function to
+  keep timing. Memory accesses still go through fastmem / the slow path.
+- Ceiling: only the time spent in translated game code. Measure first: in
+  Ordon, split frame time into generated code vs. dispatch / block lookup vs.
+  hardware emulation (GPU, DSP, video). Under about half in game code, not
+  worth it. This is item 2 of the to-try list (several blocks as one
+  function), taken to whole functions.
+- Per-game packs built offline would be faster still but contain the game's
+  code: never shared through the cloud.
