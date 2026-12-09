@@ -1197,3 +1197,4 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   attempt is a new socket id): they sat at new/new forever. Closed when the
   player list no longer has that socket.
 - diagnostics() also counts button changes per connection (sent by the guest, received by the host, with the host's port for that guest) and the data channel's state.
+- Stream quality: capture at 60 fps (was 30), ceilings 5 Mbps direct / 1.5 Mbps relayed (were 1.8-2.5 / 0.9), degradationPreference balanced (was maintain-framerate, which gave up all sharpness first). WebRTC's congestion control goes lower by itself on weak connections.

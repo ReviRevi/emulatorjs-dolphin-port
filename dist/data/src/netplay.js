@@ -785,7 +785,8 @@ export class Netplay {
                 // Capture directly from emulator canvas at 30fps
                 let rawStream;
                 try {
-                    rawStream = emuCanvas.captureStream(30);
+                    // 60: most of these consoles run at 60 fps.
+                    rawStream = emuCanvas.captureStream(60);
                 } catch (e) {
                     resolve(); return;
                 }
@@ -1172,10 +1173,14 @@ export class Netplay {
                 const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
                 if (sender) {
                     const p = sender.getParameters();
-                    p.degradationPreference = "maintain-framerate";
+                    // A ceiling, not a target: WebRTC's congestion control goes
+                    // lower on its own when the connection can't carry it, and
+                    // "balanced" gives up a little frame rate and a little
+                    // sharpness each instead of all sharpness.
+                    p.degradationPreference = "balanced";
                     if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-                    p.encodings[0].maxBitrate = 1800000;
-                    p.encodings[0].maxFramerate = 30;
+                    p.encodings[0].maxBitrate = 5000000;
+                    p.encodings[0].maxFramerate = 60;
                     p.encodings[0].priority = "high";
                     p.encodings[0].networkPriority = "high";
                     p.encodings[0].scaleResolutionDownBy = 1.0;
@@ -1323,14 +1328,15 @@ export class Netplay {
             const p = sender.getParameters();
             if (!p.encodings || !p.encodings.length) p.encodings = [{}];
 
-            // Framerate matters more than resolution for gameplay perception.
-            p.degradationPreference = "maintain-framerate";
-            p.encodings[0].maxFramerate = 30;
+            // Ceilings (see above): direct connections up to 5 Mbps, relayed
+            // ones (a TURN server's bandwidth) up to 1.5.
+            p.degradationPreference = "balanced";
+            p.encodings[0].maxFramerate = 60;
 
             if (usingRelay) {
-                p.encodings[0].maxBitrate = 900000;
+                p.encodings[0].maxBitrate = 1500000;
             } else {
-                p.encodings[0].maxBitrate = 2500000;
+                p.encodings[0].maxBitrate = 5000000;
             }
 
             p.encodings[0].scaleResolutionDownBy = 1.0;
