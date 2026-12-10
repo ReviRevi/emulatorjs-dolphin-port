@@ -47,7 +47,8 @@ for e in ev:
         p['deltas'] += a.get('timeDeltas', [])
 
 def is_cpu(p):
-    return any(n['callFrame']['functionName'] == 'CachedInterpreter::Run()' for n in p['nodes'].values())
+    # The thread running compiled blocks (works without function names too).
+    return sum(n['callFrame']['functionName'].startswith('ppc_') for n in p['nodes'].values()) > 100
 
 for key, p in profs.items():
     if not is_cpu(p):

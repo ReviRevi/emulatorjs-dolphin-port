@@ -43,10 +43,14 @@ rm -f dolphin_libretro_emscripten.a
 emar -M < merge.mri
 cp dolphin_libretro_emscripten.a "$WORK/RetroArch/emulatorjs/dolphin_libretro_emscripten.bc"
 
-# 3. Link with EmulatorJS's RetroArch frontend
+# 3. Link with EmulatorJS's RetroArch frontend. --emit-symbol-map: the
+#    function names of this exact build (the core ships without them), kept in
+#    symbols/ for reading browser traces (scripts/traceprof.py --names).
 cd "$WORK/RetroArch/emulatorjs"
-rm -f ../../EmulatorJS/data/cores/dolphin-thread-wasm.data
-emmake ./build-emulatorjs.sh --threads
+rm -f ../../EmulatorJS/data/cores/dolphin-thread-wasm.data ../dolphin_libretro.js.symbols
+DOLPHIN_EXTRA_LDFLAGS="${DOLPHIN_EXTRA_LDFLAGS:-} --emit-symbol-map" emmake ./build-emulatorjs.sh --threads
+mkdir -p "$REPO_DIR/symbols"
+gzip -9c ../dolphin_libretro.js.symbols > "$REPO_DIR/symbols/dolphin-thread-wasm.symbols.gz"
 
 # 4. Add EmulatorJS metadata to the core archive
 PKG="$(mktemp -d)"

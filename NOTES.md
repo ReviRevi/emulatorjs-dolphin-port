@@ -1299,3 +1299,39 @@ Tested here (2 vCPU, software WebGL, single core): fpbench (CPU-bound,
 the judging threshold (frame medians swing ±25% at a fixed clock): real
 hardware in dual core, where frames exclude the GPU's time, should be much
 steadier. Tune on real games with the stats overlay.
+
+## Block exit cache; function names for traces (2026-12-10)
+
+Wind Waker trace (user, i7-11800H, dual core + pipelining, DevTools open):
+the CPU thread is busy the whole time, ~90% of it in compiled game code
+(3421 functions, 9288 blocks); the page thread spends ~70% waiting for it, so
+the emulated CPU is the limit (as in the Ordon trace). By game function
+(zeldaret/tww symbols, `scripts/symprof.py`): actor-list searches ~9%
+(`cNdIt_Judge` 4.2%, `cTgIt_JudgeFilter` 3.4%, `fpcSch_JudgeByID` 1.5%),
+collision ~7%, J3D animation/matrices ~5.5%, audio ~2.5%, sea/sky/grass ~3%.
+The searches are tiny loops making an indirect call per actor: two block
+transitions per actor.
+
+- **Exit cache** (CachedInterpreterWasm.cpp, `DOLPHIN_WASM_JIT_EXITCACHE=0`
+  turns it off): every block exit looked its next block up in the
+  dispatcher's map (fast_map -> JitBlock -> normalEntry -> fn, four dependent
+  loads and three checks; a map collision went back to the C++ dispatcher).
+  Each exit site now has a slot { pc, feature_flags, epoch, fn } holding the
+  block it went to last, checked first and filled by the lookup. Any
+  destroyed block bumps the epoch (OnDestroyBlock), which empties every slot.
+  32768 slots handed out round-robin; sites sharing one only miss more.
+- New `test-content/judgebench` (shaped like `cNdIt_Judge`: 512-node list,
+  same judge function through a pointer for a whole search): checksum
+  `6f0c 5ad3` (JIT off and on, single and dual core). Single core, 4 pairs:
+  194-204 it/s off vs 270-284 on (+37%). transbench (random targets, the worst
+  case: nearly every exit misses) ~5% slower, within this box's noise;
+  transbench4k about the same. Checksums unchanged: fpbench `c056 bd4f`,
+  psqtest `f6cd 5bc8`, transbench `9bd1 bb6b`, transbench4k `e359 36cb`,
+  single and dual core.
+- **Function names:** the site's core has no name section, so traces show
+  Dolphin's code as `wasm-function[N]`. build.sh now links with
+  `--emit-symbol-map` and keeps the map in `symbols/dolphin-thread-wasm.symbols.gz`
+  (not shipped to players). Numbers change with every build: use the map from
+  the same commit as the traced core. `scripts/traceprof.py Trace.json.gz 40 40
+  --names symbols/dolphin-thread-wasm.symbols.gz`; symprof.py now finds the
+  CPU thread by its `ppc_` blocks, so it works without names.

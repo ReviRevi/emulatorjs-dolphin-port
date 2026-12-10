@@ -1241,10 +1241,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..3fe49740e2
+index 0000000000..a59e40e37c
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3793 @@
+@@ -0,0 +1,3867 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2393,6 +2393,23 @@ index 0000000000..3fe49740e2
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_psq_quant = true;
++// Block exit cache (page switch DOLPHIN_WASM_JIT_EXITCACHE=0 turns it off).
++// Every block exit looks its next block up in the dispatcher's map (fast_map
++// -> JitBlock -> normalEntry -> compiled function: four dependent loads and
++// three checks). Each exit site now remembers the last block it went to: one
++// slot { pc, feature_flags, epoch, fn }, filled by the lookup, checked first.
++// The epoch goes up whenever a block is destroyed (its table slot freed, its
++// operands' memory reused), which empties every slot at once. Slots are
++// handed out round-robin; two sites sharing one only miss more.
++EM_JS(int, dolphin_wasm_jit_exitcache, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_EXITCACHE;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_exit_cache_on = true;
++constexpr u32 EXIT_CACHE_SLOTS = 1 << 15;
++alignas(64) static u32 s_exit_cache[EXIT_CACHE_SLOTS * 4];
++static u32 s_exit_epoch = 1;
++static u32 s_exit_next = 0;
 +
 +// Tables for inline quantized psq_l/psq_st (Interpreter_LoadStorePaired.cpp):
 +// scale factors are powers of two, so the products are exact and match the
@@ -4298,6 +4315,7 @@ index 0000000000..3fe49740e2
 +  }
 +  entry.fn = 0;
 +  entry.calls = WASM_JIT_NEVER;
++  s_exit_epoch++;  // every exit cache slot is stale now
 +}
 +
 +void CachedInterpreter::WasmJitSliceTick()
@@ -4315,6 +4333,7 @@ index 0000000000..3fe49740e2
 +  s_fpr_defer = dolphin_wasm_jit_fpr_defer() != 0;
 +  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
 +  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
++  s_exit_cache_on = dolphin_wasm_jit_exitcache() != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -4450,6 +4469,42 @@ index 0000000000..3fe49740e2
 +    c.I32Ne();
 +    c.I32And();
 +    c.BrIf(loop_depth);  // the function-wide loop
++    // This exit's cache slot: the block it went to last time, if nothing
++    // has been destroyed since.
++    const u32 slot = s_exit_cache_on ?
++                         static_cast<u32>(reinterpret_cast<uintptr_t>(
++                             &s_exit_cache[(s_exit_next++ & (EXIT_CACHE_SLOTS - 1)) * 4])) :
++                         0;
++    const u32 epoch_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_exit_epoch));
++    if (slot)
++    {
++      // slot.pc == pc && slot.epoch == epoch && slot.flags == feature_flags
++      c.I32ConstU(slot);
++      c.I32Load(0);
++      c.I32ConstU(ppc);
++      c.I32Load(machine.pc);
++      c.I32Eq();
++      c.I32ConstU(slot);
++      c.I32Load(8);
++      c.I32ConstU(epoch_addr);
++      c.I32Load();
++      c.I32Eq();
++      c.I32And();
++      c.I32ConstU(slot);
++      c.I32Load(4);
++      c.I32ConstU(ppc);
++      c.I32Load(machine.feature_flags);
++      c.I32Eq();
++      c.I32And();
++      c.If();
++      c.I32ConstU(slot);
++      c.I32Load(12);
++      if (tail_calls)
++        c.ReturnCallIndirect(TYPE_I_V);
++      else
++        c.Return();
++      c.End();
++    }
 +    // block = fast_map[(pc >> 2) & mask]
 +    c.I32ConstU(ppc);
 +    c.I32Load(machine.pc);
@@ -4497,20 +4552,39 @@ index 0000000000..3fe49740e2
 +    c.End();
 +    c.LocalGet(L_E);
 +    c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, fn));
++    // next block compiled: remember it and jump into it (or return it);
++    // otherwise back to the dispatcher
++    c.LocalTee(L_E);
++    c.I32Eqz();
++    c.If();
++    c.I32Const(0);
++    c.Return();
++    c.End();
++    if (slot)
++    {
++      c.I32ConstU(slot);
++      c.LocalGet(L_V);
++      c.I32Store(0);
++      c.I32ConstU(slot);
++      c.I32ConstU(ppc);
++      c.I32Load(machine.feature_flags);
++      c.I32Store(4);
++      c.I32ConstU(slot);
++      c.I32ConstU(epoch_addr);
++      c.I32Load();
++      c.I32Store(8);
++      c.I32ConstU(slot);
++      c.LocalGet(L_E);
++      c.I32Store(12);
++    }
 +    if (tail_calls)
 +    {
-+      // next block compiled: jump into it; otherwise back to the dispatcher
-+      c.LocalTee(L_E);
-+      c.I32Eqz();
-+      c.If();
-+      c.I32Const(0);
-+      c.Return();
-+      c.End();
 +      c.LocalGet(L_E);
 +      c.ReturnCallIndirect(TYPE_I_V);
 +    }
 +    else
 +    {
++      c.LocalGet(L_E);
 +      c.Return();
 +    }
 +  };

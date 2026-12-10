@@ -1,5 +1,14 @@
-import json,collections,sys
-d=json.load(open(sys.argv[1])); ev=d['traceEvents'] if isinstance(d,dict) else d
+# python3 traceprof.py Trace.json[.gz] [top] [top-inclusive] [--names symbols/dolphin-thread-wasm.symbols.gz]
+import json,collections,sys,gzip,os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wasmnames
+args=[a for a in sys.argv[1:]]
+names={}
+if '--names' in args:
+    i=args.index('--names'); names=wasmnames.load(args[i+1]); del args[i:i+2]
+nm_of=wasmnames.namer(names)
+sys.argv=[sys.argv[0]]+args
+d=json.load((gzip.open if sys.argv[1].endswith('.gz') else open)(sys.argv[1],'rt')); ev=d['traceEvents'] if isinstance(d,dict) else d
 profiles=collections.defaultdict(lambda:{'nodes':{},'samples':[],'deltas':[]})
 tid_of={}
 for e in ev:
@@ -20,10 +29,10 @@ for k,p in profiles.items():
     for s,dt in zip(p['samples'],p['deltas']):
         n=nodes.get(s)
         if not n: continue
-        f=n['callFrame']; selfc[f['functionName'] or f.get('url','')[-30:] or '(anon)']+=dt
+        f=n['callFrame']; selfc[nm_of(f['functionName']) or f.get('url','')[-30:] or '(anon)']+=dt
         seen=set(); x=s
         while x in nodes:
-            nm=nodes[x]['callFrame']['functionName']
+            nm=nm_of(nodes[x]['callFrame']['functionName'])
             if nm not in seen: incl[nm]+=dt; seen.add(nm)
             x=parent.get(x)
             if x is None: break
