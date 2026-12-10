@@ -1394,3 +1394,5 @@ review: the return cache, repacking and the audio stretch (Mixer granule
 stretch, MAIN_AUDIO_GRANULE_STRETCH, Audio.cpp real-time push). The notes
 above describe them as they are on that branch. Tags: pre-gba-hle (8f6a2e3),
 pre-audio-toggle (e082bec), pre-split (bef0130).
+- (later the same day) The return cache is back on main, as on the branch
+  (`DOLPHIN_WASM_JIT_RETCACHE=0` turns it off). Restore tag: pre-retcache.

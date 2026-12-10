@@ -1709,10 +1709,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..a59e40e37c
+index 0000000000..aa85113f1d
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3867 @@
+@@ -0,0 +1,3964 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2878,6 +2878,22 @@ index 0000000000..a59e40e37c
 +alignas(64) static u32 s_exit_cache[EXIT_CACHE_SLOTS * 4];
 +static u32 s_exit_epoch = 1;
 +static u32 s_exit_next = 0;
++// Return cache (DOLPHIN_WASM_JIT_RETCACHE=0 turns it off): a function called
++// from many places returns somewhere else almost every time, so its blr's own
++// exit slot keeps missing. Each call exit (bl, bctrl, ...) pushes { the slot
++// of its return point, the return address } on a small shadow stack; a blr
++// exit whose LR matches the top (or the entry under it) takes that slot and
++// pops. Calls followed inside a block push nothing, so their blr finds
++// someone else's address on top, leaves it, and uses its own slot. Every hit
++// is still checked against pc, feature flags and the epoch.
++EM_JS(int, dolphin_wasm_jit_retcache, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_RETCACHE;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_ret_cache_on = true;
++constexpr u32 RET_STACK = 64;
++alignas(64) static u32 s_ret_stack[RET_STACK * 2];  // { slot, return pc }
++static u32 s_ret_sp = 0;
 +
 +// Tables for inline quantized psq_l/psq_st (Interpreter_LoadStorePaired.cpp):
 +// scale factors are powers of two, so the products are exact and match the
@@ -4802,6 +4818,7 @@ index 0000000000..a59e40e37c
 +  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
 +  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
 +  s_exit_cache_on = dolphin_wasm_jit_exitcache() != 0;
++  s_ret_cache_on = s_exit_cache_on && dolphin_wasm_jit_retcache() != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -4895,9 +4912,47 @@ index 0000000000..a59e40e37c
 +  // loop_depth: how many blocks deep the function-wide loop is from here;
 +  // in_branch: inside a conditional exit, where the fall-through path still
 +  // needs the cached registers (flush but keep them dirty).
++  // How a block exit leaves: 1 a call (pushes its return point), 2 a return.
++  auto exit_kind = [&](UGeckoInstruction i) -> int {
++    if (!s_ret_cache_on)
++      return 0;
++    if ((i.OPCD == 18 || i.OPCD == 16) && i.LK)
++      return 1;
++    if (i.OPCD == 19 && (i.SUBOP10 == 528 || i.SUBOP10 == 16))
++      return i.LK ? 1 : (i.SUBOP10 == 16 ? 2 : 0);
++    return 0;
++  };
++  const u32 ret_stack = static_cast<u32>(reinterpret_cast<uintptr_t>(s_ret_stack));
++  const u32 ret_sp = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_ret_sp));
 +  auto end_block_inline = [&](const EndBlockOperands<false>& op, u32 loop_depth = 0,
-+                              bool in_branch = false) {
++                              bool in_branch = false, int kind = 0, u32 ret_pc = 0) {
 +    emitter.Flush(in_branch);
++    if (kind == 1 && s_exit_cache_on)
++    {
++      // A call: push { its return point's slot, the return address }.
++      const u32 cont = static_cast<u32>(reinterpret_cast<uintptr_t>(
++          &s_exit_cache[(s_exit_next++ & (EXIT_CACHE_SLOTS - 1)) * 4]));
++      c.I32ConstU(ret_sp);
++      c.I32Load();
++      c.LocalTee(L_T);
++      c.I32ConstU(RET_STACK - 1);
++      c.I32And();
++      c.I32Const(3);
++      c.I32Shl();
++      c.I32ConstU(ret_stack);
++      c.I32Add();
++      c.LocalTee(L_V);
++      c.I32ConstU(cont);
++      c.I32Store(0);
++      c.LocalGet(L_V);
++      c.I32ConstU(ret_pc);
++      c.I32Store(4);
++      c.I32ConstU(ret_sp);
++      c.LocalGet(L_T);
++      c.I32Const(1);
++      c.I32Add();
++      c.I32Store();
++    }
 +    // pc = npc
 +    c.I32ConstU(ppc);
 +    c.I32ConstU(ppc);
@@ -4946,26 +5001,66 @@ index 0000000000..a59e40e37c
 +    const u32 epoch_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_exit_epoch));
 +    if (slot)
 +    {
-+      // slot.pc == pc && slot.epoch == epoch && slot.flags == feature_flags
++      // The slot to use (local L_PHYS): this exit's own, or for a return,
++      // the one its caller pushed (popped when LR matches the top, or the
++      // entry under it: a call that never returned through blr).
 +      c.I32ConstU(slot);
++      c.LocalSet(L_PHYS);
++      if (kind == 2)
++      {
++        for (u32 depth = 1; depth <= 2; depth++)
++        {
++          // e = &stack[((sp - depth) & mask) * 2]; if (e.pc == pc) ...
++          c.I32ConstU(ret_sp);
++          c.I32Load();
++          c.I32ConstU(depth);
++          c.I32Sub();
++          c.LocalTee(L_T);
++          c.I32ConstU(RET_STACK - 1);
++          c.I32And();
++          c.I32Const(3);
++          c.I32Shl();
++          c.I32ConstU(ret_stack);
++          c.I32Add();
++          c.LocalTee(L_E);
++          c.I32Load(4);
++          c.I32ConstU(ppc);
++          c.I32Load(machine.pc);
++          c.I32Eq();
++          c.LocalGet(L_PHYS);
++          c.I32ConstU(slot);
++          c.I32Eq();  // not found yet
++          c.I32And();
++          c.If();
++          c.LocalGet(L_E);
++          c.I32Load(0);
++          c.LocalSet(L_PHYS);
++          c.I32ConstU(ret_sp);
++          c.LocalGet(L_T);
++          c.I32Store();
++          c.End();
++        }
++      }
++      // slot.pc == pc && slot.epoch == epoch && slot.flags == feature_flags
++      c.LocalGet(L_PHYS);
 +      c.I32Load(0);
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.pc);
 +      c.I32Eq();
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.I32Load(8);
 +      c.I32ConstU(epoch_addr);
 +      c.I32Load();
 +      c.I32Eq();
 +      c.I32And();
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.I32Load(4);
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.feature_flags);
 +      c.I32Eq();
 +      c.I32And();
 +      c.If();
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.I32Load(12);
 +      if (tail_calls)
 +        c.ReturnCallIndirect(TYPE_I_V);
@@ -5030,18 +5125,18 @@ index 0000000000..a59e40e37c
 +    c.End();
 +    if (slot)
 +    {
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.LocalGet(L_V);
 +      c.I32Store(0);
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.feature_flags);
 +      c.I32Store(4);
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.I32ConstU(epoch_addr);
 +      c.I32Load();
 +      c.I32Store(8);
-+      c.I32ConstU(slot);
++      c.LocalGet(L_PHYS);
 +      c.LocalGet(L_E);
 +      c.I32Store(12);
 +    }
@@ -5332,7 +5427,8 @@ index 0000000000..a59e40e37c
 +      if ((block.feature_flags & FEATURE_FLAG_PERFMON) == 0)
 +      {
 +        end_block_inline(*reinterpret_cast<const EndBlockOperands<false>*>(payload),
-+                         static_cast<u32>(regions.size()));
++                         static_cast<u32>(regions.size()), false, exit_kind(prev_inst),
++                         prev_pc + 4);
 +        p = payload + size;
 +        continue;
 +      }
@@ -5415,7 +5511,8 @@ index 0000000000..a59e40e37c
 +        c.I32Ne();
 +        c.If();
 +        end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
-+                         1 + static_cast<u32>(regions.size()), true);
++                         1 + static_cast<u32>(regions.size()), true, exit_kind(prev_inst),
++                         prev_pc + 4);
 +        c.End();
 +        p = payload + size;
 +        continue;
