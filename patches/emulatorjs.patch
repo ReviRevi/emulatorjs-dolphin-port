@@ -208,7 +208,7 @@ index 8b42485..acabe16 100644
                          if (pressed2) {
                              this.dispatchEvent('buttondown', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), gamepadIndex: gamepad.index});
 diff --git a/data/src/netplay.js b/data/src/netplay.js
-index af46759..4bbe2a4 100644
+index af46759..b2d6973 100644
 --- a/data/src/netplay.js
 +++ b/data/src/netplay.js
 @@ -408,6 +408,9 @@ export class Netplay {
@@ -345,20 +345,35 @@ index af46759..4bbe2a4 100644
                  if (this.peerConnections[peerId]) this.peerConnections[peerId].usingRelay = usingRelay;
                  if (this._dcTimer) { clearTimeout(this._dcTimer); this._dcTimer = null; }
                  return;
-@@ -1252,11 +1292,20 @@ export class Netplay {
+@@ -1252,11 +1292,35 @@ export class Netplay {
              }
  
              if (t.kind === "video") {
-+                // The host's game comes first; a second stream after it is for
-+                // this guest alone (see EJS_netplayGuestVideo): to the page.
-+                const sid = (e.streams && e.streams[0]) ? e.streams[0].id : "";
-+                if (this.mainStreamId && sid && sid !== this.mainStreamId) {
-+                    const own = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([t]);
-+                    this.guestOwnStream = own;
-+                    try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(own); } catch (err) {}
-+                    return;
++                // The host's game is this connection's first video (the host
++                // adds it before anything else, so its m-line comes first); a
++                // second one is for this guest alone (EJS_netplayGuestVideo):
++                // to the page. Decided per connection, by m-line order: stream
++                // ids change when the host rebuilds its stream or reconnects.
++                const mline = (tr) => {
++                    const m = tr && tr.mid != null ? Number(tr.mid) : NaN;
++                    return Number.isFinite(m) ? m : Infinity;
++                };
++                const streamOf = (ev) => (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
++                const toPage = (stream) => {
++                    this.guestOwnStream = stream;
++                    try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(stream); } catch (err) {}
++                };
++                const first = pc.__mainVideo;
++                if (first && first.transceiver !== e.transceiver) {
++                    if (mline(e.transceiver) > mline(first.transceiver)) {
++                        toPage(streamOf(e));
++                        return;
++                    }
++                    // This one comes first after all: it's the game; the other
++                    // goes to the page.
++                    toPage(first.stream);
 +                }
-+                if (sid) this.mainStreamId = sid;
++                pc.__mainVideo = { transceiver: e.transceiver, stream: streamOf(e) };
                  gotStream = true;
 -                this._gotVideoEver = true;
                  clearTimeout(streamTimeout);
@@ -369,7 +384,7 @@ index af46759..4bbe2a4 100644
  
                  // Minimize the receiver-side jitter buffer. Default is ~200ms+,
                  // which adds perceived input lag. 0 tells the browser to target
-@@ -1303,14 +1352,15 @@ export class Netplay {
+@@ -1303,14 +1367,15 @@ export class Netplay {
              const p = sender.getParameters();
              if (!p.encodings || !p.encodings.length) p.encodings = [{}];
  
@@ -390,7 +405,7 @@ index af46759..4bbe2a4 100644
              }
  
              p.encodings[0].scaleResolutionDownBy = 1.0;
-@@ -1446,6 +1496,8 @@ export class Netplay {
+@@ -1446,6 +1511,8 @@ export class Netplay {
  
          if (this._leaving) return;
          this._leaving = true;
@@ -399,11 +414,10 @@ index af46759..4bbe2a4 100644
  
          this.updateNetplayUI(false);
          clearTimeout(this.connectionTimeout);
-@@ -1533,6 +1585,12 @@ export class Netplay {
+@@ -1533,6 +1600,11 @@ export class Netplay {
          }
          this.peerConnections = {};
  
-+        this.mainStreamId = null;
 +        if (this.guestOwnStream) {
 +            this.guestOwnStream = null;
 +            try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(null); } catch (e) {}
@@ -412,7 +426,7 @@ index af46759..4bbe2a4 100644
          if (this.video) {
              try { this.video.srcObject = null; } catch (e) {}
              this.video = null;
-@@ -1585,16 +1643,113 @@ export class Netplay {
+@@ -1585,16 +1657,113 @@ export class Netplay {
              this.emu.gameManager.functions.simulateInput(pidx, index, value);
          } else {
              this.emu.gameManager.functions.simulateInput(pidx, index, value);
@@ -528,7 +542,7 @@ index af46759..4bbe2a4 100644
          });
          return fetch(this.url + "/list?" + params.toString())
              .then((res) => res.text())
-@@ -1791,10 +1946,18 @@ export class Netplay {
+@@ -1791,10 +1960,18 @@ export class Netplay {
          if (!this.url) { this.emu.frontend.displayMessage("Network error", 5000); return; }
  
          this.previousPlayers = {};
@@ -549,7 +563,7 @@ index af46759..4bbe2a4 100644
          this.socket.on("disconnect", () => { this.leaveRoom(); });
  
          // Handle player list updates
-@@ -1814,6 +1977,20 @@ export class Netplay {
+@@ -1814,6 +1991,20 @@ export class Netplay {
  
              this.previousPlayers = users;
              this.players = users;
@@ -570,7 +584,7 @@ index af46759..4bbe2a4 100644
              this.updatePlayersTable();
              this.chatRefreshRecipients();
  
-@@ -1942,7 +2119,7 @@ export class Netplay {
+@@ -1942,7 +2133,7 @@ export class Netplay {
          this.maxPlayers = mp;
          this.extra = {
              domain: window.location.host,
@@ -579,7 +593,7 @@ index af46759..4bbe2a4 100644
              room_name: rn,
              player_name: this.name,
              userid: this.playerID,
-@@ -1953,7 +2130,7 @@ export class Netplay {
+@@ -1953,7 +2144,7 @@ export class Netplay {
  
          this.startSocketIO(() => {
              this.socket.emit("open-room", { extra: this.extra, maxPlayers: mp, password: pw }, (e) => {
@@ -588,7 +602,7 @@ index af46759..4bbe2a4 100644
                  this.roomJoined(true, rn, pw, sid);
              });
          });
-@@ -1970,7 +2147,7 @@ export class Netplay {
+@@ -1970,7 +2161,7 @@ export class Netplay {
          this.maxPlayers = mp;
          this.extra = {
              domain: window.location.host,
@@ -597,7 +611,7 @@ index af46759..4bbe2a4 100644
              room_name: rn,
              player_name: this.name,
              userid: this.playerID,
-@@ -1981,7 +2158,11 @@ export class Netplay {
+@@ -1981,7 +2172,11 @@ export class Netplay {
  
          this.startSocketIO(() => {
              this.socket.emit("join-room", { extra: this.extra, password: pw }, (e, u) => {

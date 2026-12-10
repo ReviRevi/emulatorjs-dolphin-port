@@ -1292,16 +1292,31 @@ export class Netplay {
             }
 
             if (t.kind === "video") {
-                // The host's game comes first; a second stream after it is for
-                // this guest alone (see EJS_netplayGuestVideo): to the page.
-                const sid = (e.streams && e.streams[0]) ? e.streams[0].id : "";
-                if (this.mainStreamId && sid && sid !== this.mainStreamId) {
-                    const own = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([t]);
-                    this.guestOwnStream = own;
-                    try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(own); } catch (err) {}
-                    return;
+                // The host's game is this connection's first video (the host
+                // adds it before anything else, so its m-line comes first); a
+                // second one is for this guest alone (EJS_netplayGuestVideo):
+                // to the page. Decided per connection, by m-line order: stream
+                // ids change when the host rebuilds its stream or reconnects.
+                const mline = (tr) => {
+                    const m = tr && tr.mid != null ? Number(tr.mid) : NaN;
+                    return Number.isFinite(m) ? m : Infinity;
+                };
+                const streamOf = (ev) => (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+                const toPage = (stream) => {
+                    this.guestOwnStream = stream;
+                    try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(stream); } catch (err) {}
+                };
+                const first = pc.__mainVideo;
+                if (first && first.transceiver !== e.transceiver) {
+                    if (mline(e.transceiver) > mline(first.transceiver)) {
+                        toPage(streamOf(e));
+                        return;
+                    }
+                    // This one comes first after all: it's the game; the other
+                    // goes to the page.
+                    toPage(first.stream);
                 }
-                if (sid) this.mainStreamId = sid;
+                pc.__mainVideo = { transceiver: e.transceiver, stream: streamOf(e) };
                 gotStream = true;
                 clearTimeout(streamTimeout);
                 // The track arrives with the host's offer, before any network
@@ -1585,7 +1600,6 @@ export class Netplay {
         }
         this.peerConnections = {};
 
-        this.mainStreamId = null;
         if (this.guestOwnStream) {
             this.guestOwnStream = null;
             try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(null); } catch (e) {}
