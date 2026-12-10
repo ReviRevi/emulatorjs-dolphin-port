@@ -1407,3 +1407,12 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   received vs computed, proof, game code, echo. Four Swords' first log (cut
   off by the line limit) showed the exchange fine through the start of the
   program transfer.
+- Four Swords' second log: the loader answered three status polls, then a
+  GBA state load switched it off (`[link on]`, status 08 forever, the game
+  resetting in a loop). Now, with no BIOS and no cartridge, any GBA state
+  load hands the GBA back to the loader unless a JoyBoot program is running
+  in it (boot mode byte 0xC4 = 1, a branch at 0xE0, CPU outside the BIOS
+  area). Tested: a state saved with the Cult of GBA BIOS running, loaded
+  without a BIOS: the loader boots test-content/joyboot's program.
+- Later idea (user): a splash screen for the BIOS-less GBA, like the real
+  BIOS's boot logo, while it waits.

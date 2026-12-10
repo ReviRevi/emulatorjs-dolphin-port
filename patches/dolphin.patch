@@ -885,7 +885,7 @@ index fbd4a1604c..212797aca9 100644
      std::thread m_read_thread;
      Common::Flag m_read_enabled;
 diff --git a/Source/Core/Core/HW/GBACore.cpp b/Source/Core/Core/HW/GBACore.cpp
-index 98d2f4557f..897ae4706d 100644
+index 98d2f4557f..d0a849f81d 100644
 --- a/Source/Core/Core/HW/GBACore.cpp
 +++ b/Source/Core/Core/HW/GBACore.cpp
 @@ -5,11 +5,18 @@
@@ -943,7 +943,7 @@ index 98d2f4557f..897ae4706d 100644
    m_started = true;
    start_guard.Dismiss();
    // Notify the host and handle a dimension change if that happened after reset()
-@@ -304,6 +321,94 @@ void Core::Reset()
+@@ -304,6 +321,107 @@ void Core::Reset()
      return;
  
    m_core->reset(m_core);
@@ -1011,6 +1011,19 @@ index 98d2f4557f..897ae4706d 100644
 +  return gba->memory.iwram[1] == JOYBOOT_MARK && pc >= JOYBOOT_IDLE && pc < JOYBOOT_IDLE + 0x10;
 +}
 +
++// A program started over JoyBus is running: the boot mode byte says JoyBus
++// (set by the BIOS or JoyBootStart), the JoyBus entry holds a branch, and the
++// CPU isn't in the BIOS's area. Anything else, with no BIOS here, can't answer
++// the GameCube.
++bool Core::JoyBootProgramRunning() const
++{
++  auto* gba = static_cast<::GBA*>(m_core->board);
++  const auto* ewram = reinterpret_cast<const u8*>(gba->memory.wram);
++  u32 entry;
++  std::memcpy(&entry, ewram + 0xE0, 4);
++  return ewram[0xC4] == 1 && (entry >> 24) == 0xEA && gba->cpu->gprs[ARM_PC] >= 0x4000;
++}
++
 +void Core::JoyBootStart()
 +{
 +  // As the BIOS leaves it: the program in EWRAM, boot mode 1 (JoyBus) at
@@ -1038,7 +1051,7 @@ index 98d2f4557f..897ae4706d 100644
  }
  
  bool Core::IsStarted() const
-@@ -566,7 +671,22 @@ void Core::HandleEvent(SyncEvent event)
+@@ -566,7 +684,22 @@ void Core::HandleEvent(SyncEvent event)
    if (event.event_type != SyncEventType::RunCommand)
      return;
  
@@ -1062,7 +1075,7 @@ index 98d2f4557f..897ae4706d 100644
    {
      m_response_size =
          u8(GBASIOJOYSendCommand(&m_sio_driver, m_joybus_command, m_joybus_buffer.data()));
-@@ -575,6 +695,55 @@ void Core::HandleEvent(SyncEvent event)
+@@ -575,6 +708,55 @@ void Core::HandleEvent(SyncEvent event)
    {
      m_response_size = 0;
    }
@@ -1118,20 +1131,24 @@ index 98d2f4557f..897ae4706d 100644
  
    m_command_pending.store(false, std::memory_order_release);
    m_command_pending.notify_one();
-@@ -722,6 +891,12 @@ void Core::DoState(PointerWrap& p)
+@@ -722,6 +904,16 @@ void Core::DoState(PointerWrap& p)
    if (p.IsReadMode() && m_core->stateSize(m_core) == core_state.size())
    {
      m_core->loadState(m_core, core_state.data());
 +    // Saved while waiting for a JoyBoot: wait again (a fresh session; the
-+    // GameCube retries one that was cut off). Saved after: the program runs.
-+    if (m_joyboot_hle && JoyBootWaiting())
++    // GameCube retries one that was cut off). Saved with a real BIOS that was
++    // still in charge (the CPU in the BIOS's area: its boot logo, waiting for
++    // or taking a JoyBoot) but no BIOS now: nothing would answer the GameCube
++    // (the arcade's resume states plug last time's GBAs back in), so the
++    // loader takes over. Saved with a program running: it runs.
++    if (m_joyboot_hle && (JoyBootWaiting() || !JoyBootProgramRunning()))
 +      JoyBootWait();
 +    else
 +      m_joyboot_active = false;
      if (auto host = m_host.lock())
        host->FrameEnded(m_video_buffer);
    }
-@@ -776,4 +951,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
+@@ -776,4 +968,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
    return save_path;
  }
  }  // namespace HW::GBA
@@ -1151,7 +1168,7 @@ index 98d2f4557f..897ae4706d 100644
 +#endif
  #endif  // HAS_LIBMGBA
 diff --git a/Source/Core/Core/HW/GBACore.h b/Source/Core/Core/HW/GBACore.h
-index 6b1934f71c..5e3f03c4eb 100644
+index 6b1934f71c..6b3745104e 100644
 --- a/Source/Core/Core/HW/GBACore.h
 +++ b/Source/Core/Core/HW/GBACore.h
 @@ -22,6 +22,7 @@
@@ -1172,7 +1189,7 @@ index 6b1934f71c..5e3f03c4eb 100644
  
  class Core;
  
-@@ -123,6 +127,10 @@ private:
+@@ -123,6 +127,11 @@ private:
    void HandleEvent(SyncEvent event);
  
    bool LoadBIOS(const char* bios_path);
@@ -1180,10 +1197,11 @@ index 6b1934f71c..5e3f03c4eb 100644
 +  void JoyBootWait();
 +  void JoyBootStart();
 +  bool JoyBootWaiting() const;
++  bool JoyBootProgramRunning() const;
    bool LoadSave(const char* save_path);
  
    void SetSIODriver();
-@@ -153,6 +161,15 @@ private:
+@@ -153,6 +162,15 @@ private:
    u16 m_keys = 0;
    bool m_link_enabled = false;
    bool m_force_disconnect = false;
