@@ -1335,3 +1335,49 @@ transitions per actor.
   the same commit as the traced core. `scripts/traceprof.py Trace.json.gz 40 40
   --names symbols/dolphin-thread-wasm.symbols.gz`; symprof.py now finds the
   CPU thread by its `ppc_` blocks, so it works without names.
+
+## GBA without a BIOS; audio stretch; eased clock; return cache; repack (2026-12-10)
+
+- **JoyBoot without a BIOS** (`Core/HW/GBAJoyBootHLE.cpp`, wired in
+  GBACore.cpp): a GBA started with no BIOS file and no cartridge waits in an
+  idle loop in IWRAM (marked "JBHL" there, so a save state shows it's still
+  waiting) while the core answers the GameCube's JoyBus commands as the BIOS
+  would, decrypts the program into EWRAM and starts it at its JoyBus entry
+  (0x020000E0, boot mode byte 0xC4 = 1, RCNT in JoyBus mode). SWIs come from
+  mGBA's HLE BIOS as for any BIOS-less GBA. A real BIOS file, if present, is
+  used as before. Every JoyBus reset starts a new session (games probe with
+  resets; the library's boot starts with one and expects status 08, then 18).
+  Written from the protocol, not from BIOS code; the sending side was learned
+  from the Wind Waker decompilation's SDK library and Dolphin's DSP HLE
+  (DSPHLE/UCodes/GBA.cpp), and the test sender below was written from the
+  protocol description in GBAJoyBootHLE.h (no decompiled code).
+  `test-content/joyboot`: GameCube program that JoyBoots `gba.S` to port 2
+  and checks every reply; rows 300 (ff = booted), 330 (status | error << 8),
+  360/390 the booted program's JOY_TRANS (600DB007). Passes; GBA screen red.
+- **Audio stretch** (web): when a frame takes over 1.2 refreshes, Audio.cpp
+  pushes the real time's worth (up to 3 frames) so the frontend doesn't run
+  dry; the mixer's granule queue (new `MAIN_AUDIO_GRANULE_STRETCH`, on for
+  the web build) replays granules while it's short, more the shorter it is,
+  so the sound slows at its own pitch instead of crackling. Not listened to
+  here.
+- **Dynamic clock eased:** steps 3-10 down / 3 up (were 5-15 / 5), and a new
+  clock moves one point every 3 frames.
+- **Return cache** (`DOLPHIN_WASM_JIT_RETCACHE=0` off): call exits push {return
+  point's exit slot, return address} on a 64-entry shadow stack; a blr exit
+  whose LR matches the top (or the entry below) uses and pops that slot.
+  `test-content/retbench` (two small functions called from 64 sites;
+  checksum `9a27 ac32`): no change with default block following (the calls
+  are followed into the caller's block), +6% (591 -> 625 it/s) with
+  DOLPHIN_WASM_JIT_FOLLOW=0. Kept: correct, cheap.
+- **Repack** (`DOLPHIN_WASM_JIT_REPACK=0` off, N>1 = most blocks, default
+  2048): compiled blocks count their entries (`WasmEntryOperands::hits`, the
+  old padding word) and their function bodies are kept; every 3 s (real
+  time) the blocks covering 95% of entries are rebuilt into one module (at
+  most 4 MB), old slots freed, exit-cache epoch bumped; skipped when 90% of
+  them are already packed together. transbench4k single core: 66 -> 70 it/s
+  (3 of 3 pairs; one repack of 3464 blocks, 2.1 MB). Smaller than the
+  module-crossing microbenchmark suggested: the register flush/reload and
+  slice bookkeeping around each transition dominate.
+- Checksums with everything on, single and dual core: fpbench `c056 bd4f`,
+  psqtest `f6cd 5bc8`, transbench `9bd1 bb6b`, transbench4k `e359 36cb`,
+  judgebench `6f0c 5ad3`, retbench `9a27 ac32`.
