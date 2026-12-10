@@ -1402,3 +1402,8 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   GBA; `EJS_emulator.Module._dolphin_gba_log()` prints the whole log at once
   from the page. For comparing a game's exchange with the real BIOS and with
   JoyBootHLE (Four Swords Adventures sees the GBAs but never starts them).
+  The log now folds the loader's program words (first and last 8 shown, the
+  rest counted) and notes what the loader decided: key B and length, CRC
+  received vs computed, proof, game code, echo. Four Swords' first log (cut
+  off by the line limit) showed the exchange fine through the start of the
+  program transfer.
