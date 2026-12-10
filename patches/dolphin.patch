@@ -66,78 +66,6 @@ index a874dc4e90..9d9daf9f3d 100644
 +  # and vertex loops (all current browsers support it).
 +  target_compile_options(xxhash PRIVATE -msimd128)
 +endif()
-diff --git a/Source/Core/AudioCommon/Mixer.cpp b/Source/Core/AudioCommon/Mixer.cpp
-index a57b6024b7..93d59d8d79 100644
---- a/Source/Core/AudioCommon/Mixer.cpp
-+++ b/Source/Core/AudioCommon/Mixer.cpp
-@@ -429,6 +429,7 @@ void Mixer::RefreshConfig()
-   m_config_emulation_speed = Config::Get(Config::MAIN_EMULATION_SPEED);
-   m_config_audio_preserve_pitch = Config::Get(Config::MAIN_AUDIO_PRESERVE_PITCH);
-   m_config_fill_audio_gaps = Config::Get(Config::MAIN_AUDIO_FILL_GAPS);
-+  m_config_audio_granule_stretch = Config::Get(Config::MAIN_AUDIO_GRANULE_STRETCH);
-   m_config_audio_buffer_ms = Config::Get(Config::MAIN_AUDIO_BUFFER_SIZE);
-   m_config_wiimote_routing_enabled = Config::Get(Config::MAIN_WIIMOTE_AUDIO_ROUTING_ENABLED);
-   for (std::size_t i = 0; i < m_config_wiimote_output_enabled.size(); ++i)
-@@ -564,6 +565,36 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
-     tail = (head - gap) & GRANULE_QUEUE_MASK;
-   }
- 
-+  // Granule stretch: when the emulation falls behind, fewer samples arrive
-+  // than are played. Instead of running dry (gaps, crackle), a short queue
-+  // plays some granules twice, more the shorter it is: the sound slows down
-+  // smoothly at its own pitch (each granule is a few ms, windowed and
-+  // overlapped by half, so a repeat blends in).
-+  if (m_mixer->m_config_audio_granule_stretch)
-+  {
-+    const std::size_t queued = (head - tail) & GRANULE_QUEUE_MASK;
-+    const std::size_t target = std::max<std::size_t>(2, granule_queue_size >> 1);
-+    bool repeat = queued <= 1;
-+    if (!repeat && queued < target)
-+    {
-+      m_stretch_acc += float(target - queued) / float(target);
-+      if (m_stretch_acc >= 1.0f)
-+      {
-+        m_stretch_acc -= 1.0f;
-+        repeat = true;
-+      }
-+    }
-+    if (repeat)
-+    {
-+      *granule = m_last;
-+      return false;
-+    }
-+    *granule = m_queue[tail];
-+    m_last = *granule;
-+    m_queue_tail.store((tail + 1) & GRANULE_QUEUE_MASK, std::memory_order_release);
-+    return false;
-+  }
-+
-   // Checks to see if the queue is empty.
-   std::size_t next_tail = (tail + 1) & GRANULE_QUEUE_MASK;
-   if (next_tail == head)
-diff --git a/Source/Core/AudioCommon/Mixer.h b/Source/Core/AudioCommon/Mixer.h
-index aca334bcf8..cfd59eb00a 100644
---- a/Source/Core/AudioCommon/Mixer.h
-+++ b/Source/Core/AudioCommon/Mixer.h
-@@ -144,6 +144,10 @@ private:
- 
-     u32 m_current_index = 0;
-     Granule m_front, m_back;
-+    // Granule stretch (MAIN_AUDIO_GRANULE_STRETCH): the last granule handed
-+    // out, played again while the queue is short.
-+    Granule m_last{};
-+    float m_stretch_acc = 0.0f;
- 
-     std::atomic<std::size_t> m_granule_queue_size{20};
-     std::array<Granule, MAX_GRANULE_QUEUE_SIZE> m_queue;
-@@ -197,6 +201,7 @@ private:
-   float m_config_emulation_speed;
-   bool m_config_audio_preserve_pitch;
-   bool m_config_fill_audio_gaps;
-+  bool m_config_audio_granule_stretch = false;
-   int m_config_audio_buffer_ms;
-   bool m_config_wiimote_routing_enabled = false;
-   std::array<bool, 4> m_config_wiimote_output_enabled{};
 diff --git a/Source/Core/Common/CMakeLists.txt b/Source/Core/Common/CMakeLists.txt
 index 66a074aa1b..b37cdcc966 100644
 --- a/Source/Core/Common/CMakeLists.txt
@@ -694,30 +622,6 @@ index 5761687b95..6c79926a9a 100644
      HW/SI/SI_DeviceGBAEmu.cpp
      HW/SI/SI_DeviceGBAEmu.h
    )
-diff --git a/Source/Core/Core/Config/MainSettings.cpp b/Source/Core/Core/Config/MainSettings.cpp
-index f0cc8511b7..400207e993 100644
---- a/Source/Core/Core/Config/MainSettings.cpp
-+++ b/Source/Core/Core/Config/MainSettings.cpp
-@@ -76,6 +76,7 @@ const Info<AudioCommon::DPL2Quality> MAIN_DPL2_QUALITY{{System::Main, "Core", "D
- const Info<int> MAIN_AUDIO_LATENCY{{System::Main, "Core", "AudioLatency"}, 20};
- const Info<int> MAIN_AUDIO_BUFFER_SIZE{{System::Main, "Core", "AudioBufferSize"}, 80};
- const Info<bool> MAIN_AUDIO_FILL_GAPS{{System::Main, "Core", "AudioFillGaps"}, true};
-+const Info<bool> MAIN_AUDIO_GRANULE_STRETCH{{System::Main, "Core", "AudioGranuleStretch"}, false};
- const Info<bool> MAIN_AUDIO_PRESERVE_PITCH{{System::Main, "Core", "AudioPreservePitch"}, false};
- const Info<std::string> MAIN_MEMCARD_A_PATH{{System::Main, "Core", "MemcardAPath"}, ""};
- const Info<std::string> MAIN_MEMCARD_B_PATH{{System::Main, "Core", "MemcardBPath"}, ""};
-diff --git a/Source/Core/Core/Config/MainSettings.h b/Source/Core/Core/Config/MainSettings.h
-index 4bb1c36db9..12630549ec 100644
---- a/Source/Core/Core/Config/MainSettings.h
-+++ b/Source/Core/Core/Config/MainSettings.h
-@@ -83,6 +83,7 @@ extern const Info<AudioCommon::DPL2Quality> MAIN_DPL2_QUALITY;
- extern const Info<int> MAIN_AUDIO_LATENCY;
- extern const Info<int> MAIN_AUDIO_BUFFER_SIZE;
- extern const Info<bool> MAIN_AUDIO_FILL_GAPS;
-+extern const Info<bool> MAIN_AUDIO_GRANULE_STRETCH;
- extern const Info<bool> MAIN_AUDIO_PRESERVE_PITCH;
- extern const Info<std::string> MAIN_MEMCARD_A_PATH;
- extern const Info<std::string> MAIN_MEMCARD_B_PATH;
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
 index 4f70022221..749e790016 100644
 --- a/Source/Core/Core/Core.cpp
@@ -1667,7 +1571,7 @@ index 3ec24a3016..c452c8c5a6 100644
    }
    if (code_block.m_broken)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
-index dd940e89a2..153e9ebb3d 100644
+index dd940e89a2..6cd9bc9d1f 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
 @@ -4,6 +4,7 @@
@@ -1708,7 +1612,7 @@ index dd940e89a2..153e9ebb3d 100644
    const char* GetName() const override { return "Cached Interpreter"; }
    const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
  
-@@ -72,6 +89,21 @@ private:
+@@ -72,6 +89,19 @@ private:
  
    void LogGeneratedCode() const;
  
@@ -1720,8 +1624,6 @@ index dd940e89a2..153e9ebb3d 100644
 +  // Compiled blocks waiting to be installed together as one module.
 +  struct WasmBatchItem;
 +  static void WasmBatchFlush();
-+  static void WasmRepack();
-+  static bool WasmInstallModule(WasmBatchItem* items, size_t n);
 +  static std::vector<WasmBatchItem> s_wasm_batch;
 +  static size_t s_wasm_batch_bytes;
 +  static u32 s_wasm_batch_age;
@@ -1730,7 +1632,7 @@ index dd940e89a2..153e9ebb3d 100644
    struct StartProfiledBlockOperands;
    template <bool profiled>
    struct EndBlockOperands;
-@@ -81,6 +113,7 @@ private:
+@@ -81,6 +111,7 @@ private:
    struct WriteBrokenBlockNPCOperands;
    struct CheckHaltOperands;
    struct CheckIdleOperands;
@@ -1738,7 +1640,7 @@ index dd940e89a2..153e9ebb3d 100644
  
    static s32 StartProfiledBlock(PowerPC::PowerPCState& ppc_state,
                                  const StartProfiledBlockOperands& operands);
-@@ -110,6 +143,11 @@ private:
+@@ -110,6 +141,11 @@ private:
    static s32 CheckBreakpoint(std::ostream& stream, const CheckHaltOperands& operands);
    static s32 CheckIdle(PowerPC::PowerPCState& ppc_state, const CheckIdleOperands& operands);
    static s32 CheckIdle(std::ostream& stream, const CheckIdleOperands& operands);
@@ -1750,7 +1652,7 @@ index dd940e89a2..153e9ebb3d 100644
  
    Common::RangeSizeSet<u8*> m_free_ranges;
    CachedInterpreterBlockCache m_block_cache;
-@@ -135,6 +173,14 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
+@@ -135,6 +171,14 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
    JitBlock::ProfileData* profile_data;
  };
  
@@ -1765,7 +1667,7 @@ index dd940e89a2..153e9ebb3d 100644
  struct CachedInterpreter::InterpretOperands
  {
    Interpreter& interpreter;
-@@ -174,3 +220,15 @@ struct CachedInterpreter::CheckIdleOperands
+@@ -174,3 +218,15 @@ struct CachedInterpreter::CheckIdleOperands
    CoreTiming::CoreTimingManager& core_timing;
    u32 idle_pc;
  };
@@ -1778,7 +1680,7 @@ index dd940e89a2..153e9ebb3d 100644
 +  u32 fn;
 +  u32 calls;
 +  JitBlock* block;
-+  u32 hits;  // entries into the compiled block since the last repack
++  u32 : 32;
 +};
 +#endif
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
@@ -1807,10 +1709,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..59d961dddb
+index 0000000000..a59e40e37c
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,4089 @@
+@@ -0,0 +1,3867 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1837,10 +1739,6 @@ index 0000000000..59d961dddb
 +#ifdef __EMSCRIPTEN__
 +
 +#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
-+
-+#include <algorithm>
-+#include <unordered_map>
-+#include <unordered_set>
 +
 +#include <cmath>
 +#include <limits>
@@ -2980,22 +2878,6 @@ index 0000000000..59d961dddb
 +alignas(64) static u32 s_exit_cache[EXIT_CACHE_SLOTS * 4];
 +static u32 s_exit_epoch = 1;
 +static u32 s_exit_next = 0;
-+// Return cache (DOLPHIN_WASM_JIT_RETCACHE=0 turns it off): a function called
-+// from many places returns somewhere else almost every time, so its blr's own
-+// exit slot keeps missing. Each call exit (bl, bctrl, ...) pushes { the slot
-+// of its return point, the return address } on a small shadow stack; a blr
-+// exit whose LR matches the top (or the entry under it) takes that slot and
-+// pops. Calls followed inside a block push nothing, so their blr finds
-+// someone else's address on top, leaves it, and uses its own slot. Every hit
-+// is still checked against pc, feature flags and the epoch.
-+EM_JS(int, dolphin_wasm_jit_retcache, (), {
-+  var v = globalThis.DOLPHIN_WASM_JIT_RETCACHE;
-+  return v === undefined ? 1 : (+v ? 1 : 0);
-+});
-+static bool s_ret_cache_on = true;
-+constexpr u32 RET_STACK = 64;
-+alignas(64) static u32 s_ret_stack[RET_STACK * 2];  // { slot, return pc }
-+static u32 s_ret_sp = 0;
 +
 +// Tables for inline quantized psq_l/psq_st (Interpreter_LoadStorePaired.cpp):
 +// scale factors are powers of two, so the products are exact and match the
@@ -4849,30 +4731,6 @@ index 0000000000..59d961dddb
 +  std::vector<u8> code;  // function body
 +};
 +std::vector<CachedInterpreter::WasmBatchItem> CachedInterpreter::s_wasm_batch;
-+// Repacking hot blocks (DOLPHIN_WASM_JIT_REPACK=0 turns it off). Blocks go
-+// into modules in the order they became hot, 64 at a time, so blocks that
-+// call each other usually sit in different modules, and a call between
-+// modules costs ~2-3x one within a module (Chrome: 93-195 vs 55 ns). Every
-+// few seconds the blocks entered most since the last look (counted at block
-+// entry, `hits`) are rebuilt together into one module from the function
-+// bodies kept at install, and switched over; their old table slots are freed
-+// (old modules go once nothing uses them) and the exit caches emptied. Skipped
-+// while the hot set stays about the same.
-+// (A value above 1 sets the most blocks per repack, default 2048.)
-+EM_JS(int, dolphin_wasm_jit_repack, (), {
-+  var v = globalThis.DOLPHIN_WASM_JIT_REPACK;
-+  return v === undefined ? 1 : (+v | 0);
-+});
-+// Module.wasmJitRepacks: how many repacks, and the last one's size.
-+EM_JS(void, dolphin_wasm_jit_note_repack, (int blocks, int bytes), {
-+  Module.wasmJitRepacks = (Module.wasmJitRepacks || 0) + 1;
-+  Module.wasmJitRepackLast = { blocks: blocks, bytes: bytes };
-+});
-+// Keyed by the block's WasmEntryOperands (void*: the type is private).
-+static std::unordered_map<void*, std::vector<u8>> s_wasm_bodies;
-+static std::unordered_set<void*> s_wasm_hot;
-+static u32 s_wasm_repack_age = 0;
-+static u32 s_wasm_repacks = 0;
 +size_t CachedInterpreter::s_wasm_batch_bytes = 0;
 +u32 CachedInterpreter::s_wasm_batch_age = 0;
 +
@@ -4925,8 +4783,6 @@ index 0000000000..59d961dddb
 +  }
 +  entry.fn = 0;
 +  entry.calls = WASM_JIT_NEVER;
-+  s_wasm_bodies.erase(&entry);
-+  s_wasm_hot.erase(&entry);
 +  s_exit_epoch++;  // every exit cache slot is stale now
 +}
 +
@@ -4934,19 +4790,6 @@ index 0000000000..59d961dddb
 +{
 +  if (!s_wasm_batch.empty() && ++s_wasm_batch_age >= WasmBatchWait())
 +    WasmBatchFlush();
-+  // Every three seconds (checked every 1024 slices).
-+  static const bool repack = dolphin_wasm_jit_repack() != 0 && s_exit_cache_on;
-+  static double last_repack_ms = 0;
-+  if (repack && ++s_wasm_repack_age >= 1024)
-+  {
-+    s_wasm_repack_age = 0;
-+    const double now = emscripten_get_now();
-+    if (now - last_repack_ms >= 3000.0)
-+    {
-+      last_repack_ms = now;
-+      WasmRepack();
-+    }
-+  }
 +}
 +
 +void CachedInterpreter::CompileWasm(WasmEntryOperands& entry)
@@ -4959,7 +4802,6 @@ index 0000000000..59d961dddb
 +  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
 +  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
 +  s_exit_cache_on = dolphin_wasm_jit_exitcache() != 0;
-+  s_ret_cache_on = s_exit_cache_on && dolphin_wasm_jit_retcache() != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -5053,47 +4895,9 @@ index 0000000000..59d961dddb
 +  // loop_depth: how many blocks deep the function-wide loop is from here;
 +  // in_branch: inside a conditional exit, where the fall-through path still
 +  // needs the cached registers (flush but keep them dirty).
-+  // How a block exit leaves: 1 a call (pushes its return point), 2 a return.
-+  auto exit_kind = [&](UGeckoInstruction i) -> int {
-+    if (!s_ret_cache_on)
-+      return 0;
-+    if ((i.OPCD == 18 || i.OPCD == 16) && i.LK)
-+      return 1;
-+    if (i.OPCD == 19 && (i.SUBOP10 == 528 || i.SUBOP10 == 16))
-+      return i.LK ? 1 : (i.SUBOP10 == 16 ? 2 : 0);
-+    return 0;
-+  };
-+  const u32 ret_stack = static_cast<u32>(reinterpret_cast<uintptr_t>(s_ret_stack));
-+  const u32 ret_sp = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_ret_sp));
 +  auto end_block_inline = [&](const EndBlockOperands<false>& op, u32 loop_depth = 0,
-+                              bool in_branch = false, int kind = 0, u32 ret_pc = 0) {
++                              bool in_branch = false) {
 +    emitter.Flush(in_branch);
-+    if (kind == 1 && s_exit_cache_on)
-+    {
-+      // A call: push { its return point's slot, the return address }.
-+      const u32 cont = static_cast<u32>(reinterpret_cast<uintptr_t>(
-+          &s_exit_cache[(s_exit_next++ & (EXIT_CACHE_SLOTS - 1)) * 4]));
-+      c.I32ConstU(ret_sp);
-+      c.I32Load();
-+      c.LocalTee(L_T);
-+      c.I32ConstU(RET_STACK - 1);
-+      c.I32And();
-+      c.I32Const(3);
-+      c.I32Shl();
-+      c.I32ConstU(ret_stack);
-+      c.I32Add();
-+      c.LocalTee(L_V);
-+      c.I32ConstU(cont);
-+      c.I32Store(0);
-+      c.LocalGet(L_V);
-+      c.I32ConstU(ret_pc);
-+      c.I32Store(4);
-+      c.I32ConstU(ret_sp);
-+      c.LocalGet(L_T);
-+      c.I32Const(1);
-+      c.I32Add();
-+      c.I32Store();
-+    }
 +    // pc = npc
 +    c.I32ConstU(ppc);
 +    c.I32ConstU(ppc);
@@ -5142,66 +4946,26 @@ index 0000000000..59d961dddb
 +    const u32 epoch_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_exit_epoch));
 +    if (slot)
 +    {
-+      // The slot to use (local L_PHYS): this exit's own, or for a return,
-+      // the one its caller pushed (popped when LR matches the top, or the
-+      // entry under it: a call that never returned through blr).
-+      c.I32ConstU(slot);
-+      c.LocalSet(L_PHYS);
-+      if (kind == 2)
-+      {
-+        for (u32 depth = 1; depth <= 2; depth++)
-+        {
-+          // e = &stack[((sp - depth) & mask) * 2]; if (e.pc == pc) ...
-+          c.I32ConstU(ret_sp);
-+          c.I32Load();
-+          c.I32ConstU(depth);
-+          c.I32Sub();
-+          c.LocalTee(L_T);
-+          c.I32ConstU(RET_STACK - 1);
-+          c.I32And();
-+          c.I32Const(3);
-+          c.I32Shl();
-+          c.I32ConstU(ret_stack);
-+          c.I32Add();
-+          c.LocalTee(L_E);
-+          c.I32Load(4);
-+          c.I32ConstU(ppc);
-+          c.I32Load(machine.pc);
-+          c.I32Eq();
-+          c.LocalGet(L_PHYS);
-+          c.I32ConstU(slot);
-+          c.I32Eq();  // not found yet
-+          c.I32And();
-+          c.If();
-+          c.LocalGet(L_E);
-+          c.I32Load(0);
-+          c.LocalSet(L_PHYS);
-+          c.I32ConstU(ret_sp);
-+          c.LocalGet(L_T);
-+          c.I32Store();
-+          c.End();
-+        }
-+      }
 +      // slot.pc == pc && slot.epoch == epoch && slot.flags == feature_flags
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.I32Load(0);
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.pc);
 +      c.I32Eq();
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.I32Load(8);
 +      c.I32ConstU(epoch_addr);
 +      c.I32Load();
 +      c.I32Eq();
 +      c.I32And();
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.I32Load(4);
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.feature_flags);
 +      c.I32Eq();
 +      c.I32And();
 +      c.If();
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.I32Load(12);
 +      if (tail_calls)
 +        c.ReturnCallIndirect(TYPE_I_V);
@@ -5266,18 +5030,18 @@ index 0000000000..59d961dddb
 +    c.End();
 +    if (slot)
 +    {
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.LocalGet(L_V);
 +      c.I32Store(0);
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.feature_flags);
 +      c.I32Store(4);
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.I32ConstU(epoch_addr);
 +      c.I32Load();
 +      c.I32Store(8);
-+      c.LocalGet(L_PHYS);
++      c.I32ConstU(slot);
 +      c.LocalGet(L_E);
 +      c.I32Store(12);
 +    }
@@ -5292,14 +5056,6 @@ index 0000000000..59d961dddb
 +      c.Return();
 +    }
 +  };
-+
-+  // Count entries (WasmRepack picks the blocks entered most).
-+  c.I32ConstU(entry_addr);
-+  c.I32ConstU(entry_addr);
-+  c.I32Load(offsetof(WasmEntryOperands, hits));
-+  c.I32Const(1);
-+  c.I32Add();
-+  c.I32Store(offsetof(WasmEntryOperands, hits));
 +
 +  c.Loop();  // target of the tight-loop branch in end_block_inline
 +
@@ -5576,8 +5332,7 @@ index 0000000000..59d961dddb
 +      if ((block.feature_flags & FEATURE_FLAG_PERFMON) == 0)
 +      {
 +        end_block_inline(*reinterpret_cast<const EndBlockOperands<false>*>(payload),
-+                         static_cast<u32>(regions.size()), false, exit_kind(prev_inst),
-+                         prev_pc + 4);
++                         static_cast<u32>(regions.size()));
 +        p = payload + size;
 +        continue;
 +      }
@@ -5660,8 +5415,7 @@ index 0000000000..59d961dddb
 +        c.I32Ne();
 +        c.If();
 +        end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
-+                         1 + static_cast<u32>(regions.size()), true, exit_kind(prev_inst),
-+                         prev_pc + 4);
++                         1 + static_cast<u32>(regions.size()), true);
 +        c.End();
 +        p = payload + size;
 +        continue;
@@ -5754,36 +5508,6 @@ index 0000000000..59d961dddb
 +  s_wasm_batch_bytes = 0;
 +  s_wasm_batch_age = 0;
 +  auto install = [](WasmBatchItem* items, size_t n) -> bool {
-+    if (!WasmInstallModule(items, n))
-+      return false;
-+    for (size_t i = 0; i < n; i++)
-+    {
-+      const int slot = dolphin_wasm_jit_slot(static_cast<int>(i));
-+      items[i].entry->fn = static_cast<u32>(slot > 0 ? slot : 0);
-+      items[i].entry->calls = slot > 0 ? WASM_JIT_THRESHOLD : WASM_JIT_NEVER;
-+      items[i].entry->hits = 0;
-+      if (slot > 0)
-+        s_wasm_bodies[items[i].entry] = items[i].code;
-+    }
-+    return true;
-+  };
-+  if (install(batch.data(), batch.size()))
-+    return;
-+  // A module that fails to compile fails as a whole: one at a time, so only
-+  // the bad block stays interpreted.
-+  for (WasmBatchItem& item : batch)
-+  {
-+    if (!install(&item, 1))
-+      item.entry->calls = WASM_JIT_NEVER;
-+  }
-+}
-+
-+// Builds and instantiates one module of `n` block functions; their table
-+// slots then come from dolphin_wasm_jit_slot(i).
-+bool CachedInterpreter::WasmInstallModule(WasmBatchItem* items, size_t n)
-+{
-+  using namespace WasmJit;
-+  {
 +    std::vector<const std::vector<u8>*> codes;
 +    std::vector<std::string> names;
 +    std::vector<const char*> name_ptrs;
@@ -5800,72 +5524,28 @@ index 0000000000..59d961dddb
 +        {{L_I32_COUNT, I32}, {L_I64_COUNT, I64}, {L_F64_COUNT, F64}}, codes, name_ptrs);
 +    if (n == 1)
 +      dolphin_wasm_jit_maybe_dump(module.data(), static_cast<int>(module.size()), items[0].addr);
-+    return dolphin_wasm_jit_install(module.data(), static_cast<int>(module.size()),
-+                                    static_cast<int>(n), items[0].addr) == static_cast<int>(n);
-+  }
-+}
-+
-+void CachedInterpreter::WasmRepack()
-+{
-+  static const size_t MAX_BLOCKS =
-+      dolphin_wasm_jit_repack() > 1 ? static_cast<size_t>(dolphin_wasm_jit_repack()) : 2048;
-+  constexpr size_t MAX_BYTES = 4 << 20;
-+  std::vector<std::pair<u32, WasmEntryOperands*>> hot;
-+  u64 total = 0;
-+  for (auto& [key, body] : s_wasm_bodies)
-+  {
-+    auto* entry = static_cast<WasmEntryOperands*>(key);
-+    if (entry->fn != 0 && entry->hits != 0)
++    if (dolphin_wasm_jit_install(module.data(), static_cast<int>(module.size()),
++                                 static_cast<int>(n), items[0].addr) != static_cast<int>(n))
 +    {
-+      hot.emplace_back(entry->hits, entry);
-+      total += entry->hits;
++      return false;
 +    }
-+    entry->hits = 0;
-+  }
-+  if (hot.size() < 64 || total == 0)
++    for (size_t i = 0; i < n; i++)
++    {
++      const int slot = dolphin_wasm_jit_slot(static_cast<int>(i));
++      items[i].entry->fn = static_cast<u32>(slot > 0 ? slot : 0);
++      items[i].entry->calls = slot > 0 ? WASM_JIT_THRESHOLD : WASM_JIT_NEVER;
++    }
++    return true;
++  };
++  if (install(batch.data(), batch.size()))
 +    return;
-+  std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-+  // The blocks covering 95% of entries (at most MAX_BLOCKS / MAX_BYTES).
-+  std::vector<WasmBatchItem> items;
-+  size_t bytes = 0, same = 0;
-+  u64 covered = 0;
-+  for (const auto& [hits, entry] : hot)
++  // A module that fails to compile fails as a whole: one at a time, so only
++  // the bad block stays interpreted.
++  for (WasmBatchItem& item : batch)
 +  {
-+    if (covered * 100 >= total * 95 || items.size() >= MAX_BLOCKS)
-+      break;
-+    const std::vector<u8>& body = s_wasm_bodies[entry];
-+    if (bytes + body.size() > MAX_BYTES)
-+      break;
-+    covered += hits;
-+    bytes += body.size();
-+    same += s_wasm_hot.count(entry);
-+    WasmBatchItem item;
-+    item.entry = entry;
-+    item.addr = entry->block ? entry->block->effectiveAddress : 0;
-+    item.code = body;
-+    items.push_back(std::move(item));
++    if (!install(&item, 1))
++      item.entry->calls = WASM_JIT_NEVER;
 +  }
-+  // Mostly the blocks already packed together: leave them.
-+  if (items.size() < 64 || same * 10 >= items.size() * 9)
-+    return;
-+  if (!WasmInstallModule(items.data(), items.size()))
-+    return;
-+  s_wasm_hot.clear();
-+  for (size_t i = 0; i < items.size(); i++)
-+  {
-+    const int slot = dolphin_wasm_jit_slot(static_cast<int>(i));
-+    if (slot <= 0)
-+      continue;
-+    WasmEntryOperands* entry = items[i].entry;
-+    const u32 old = entry->fn;
-+    entry->fn = static_cast<u32>(slot);
-+    if (old != 0)
-+      dolphin_wasm_jit_free(static_cast<int>(old));
-+    s_wasm_hot.insert(entry);
-+  }
-+  s_exit_epoch++;  // exit caches may hold the old slots
-+  s_wasm_repacks++;
-+  dolphin_wasm_jit_note_repack(static_cast<int>(items.size()), static_cast<int>(bytes));
 +}
 +
 +#endif  // __EMSCRIPTEN__
@@ -6375,25 +6055,20 @@ index f9081bae93..002b77bcb8 100644
    bool m_enable_div_by_zero_exceptions = false;
  };
 diff --git a/Source/Core/DolphinLibretro/Audio.cpp b/Source/Core/DolphinLibretro/Audio.cpp
-index 04deefa3ea..80a0e5476f 100644
+index 04deefa3ea..4e183854df 100644
 --- a/Source/Core/DolphinLibretro/Audio.cpp
 +++ b/Source/Core/DolphinLibretro/Audio.cpp
-@@ -1,5 +1,14 @@
+@@ -1,4 +1,9 @@
  #include <libretro.h>
-+#ifdef __EMSCRIPTEN__
-+#include <emscripten.h>
-+#endif
 +#include <mutex>
 +#include <vector>
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten/threading.h>
 +#endif
  #include "Audio.h"
-+#include "Common/GL/GLUtil.h"
  #include "Common/Logging/Log.h"
  #include "Common/Thread.h"
- #include "Core/Config/MainSettings.h"
-@@ -13,6 +22,37 @@ namespace Audio
+@@ -13,6 +18,37 @@ namespace Audio
  {
  retro_audio_sample_batch_t batch_cb = nullptr;
  
@@ -6431,7 +6106,7 @@ index 04deefa3ea..80a0e5476f 100644
  static std::atomic<bool> g_buf_support{false};
  static std::atomic<unsigned> g_buf_occupancy{0};
  static std::atomic<bool> g_buf_underrun{false};
-@@ -176,20 +216,20 @@ void Stream::Update(unsigned int num_samples)
+@@ -176,20 +212,20 @@ void Stream::Update(unsigned int num_samples)
  
    // First push the minimum threshold block
    m_mixer->Mix(m_buffer, MIN_SAMPLES);
@@ -6455,7 +6130,7 @@ index 04deefa3ea..80a0e5476f 100644
    }
  }
  
-@@ -208,14 +248,14 @@ void Stream::MixAndPush(unsigned int num_samples)
+@@ -208,14 +244,14 @@ void Stream::MixAndPush(unsigned int num_samples)
    while (avail >= MAX_SAMPLES)
    {
      m_mixer->Mix(m_buffer, MAX_SAMPLES);
@@ -6472,7 +6147,7 @@ index 04deefa3ea..80a0e5476f 100644
    }
    else if (avail > 0)
    {
-@@ -226,6 +266,13 @@ void Stream::MixAndPush(unsigned int num_samples)
+@@ -226,6 +262,13 @@ void Stream::MixAndPush(unsigned int num_samples)
  // Per frame sync: each field's samples go to the frontend from the CPU thread as the field ends,
  void Stream::NewField()
  {
@@ -6486,37 +6161,7 @@ index 04deefa3ea..80a0e5476f 100644
    PushAudioForFrame();
  }
  
-@@ -248,6 +295,29 @@ void Stream::PushAudioForFrame()
- 
-   samples_for_frame = std::clamp(samples_for_frame, MIN_SAMPLES, MAX_SAMPLES);
- 
-+#ifdef __EMSCRIPTEN__
-+  // Behind real time (the frame took clearly longer than a refresh): hand the
-+  // frontend the real time's worth so its buffer doesn't run dry and crackle;
-+  // the mixer stretches the frame's samples over it (MAIN_AUDIO_GRANULE_STRETCH,
-+  // set from the same switch in Boot.cpp). Capped at three frames.
-+  // Off by default; globalThis.DOLPHIN_AUDIO_STRETCH = 1 turns it on.
-+  // Suspected of making the game run in bursts (the frontend's audio sync
-+  // waiting on a buffer kept full, slowing frames further, which pushes more
-+  // audio still).
-+  static const bool stretch = WebGLDebugFlag("DOLPHIN_AUDIO_STRETCH", 0) != 0;
-+  static double last_push_ms = 0.0;
-+  const double now_ms = emscripten_get_now();
-+  const double frame_ms = 1000.0 / frame_rate;
-+  if (stretch && last_push_ms > 0.0)
-+  {
-+    const double elapsed_ms = std::min(now_ms - last_push_ms, 3.0 * frame_ms);
-+    if (elapsed_ms > 1.2 * frame_ms)
-+      samples_for_frame = std::max(
-+          samples_for_frame, static_cast<unsigned>(m_sample_rate * elapsed_ms / 1000.0));
-+  }
-+  last_push_ms = now_ms;
-+#endif
-+
-   MixAndPush(samples_for_frame);
- }
- 
-@@ -286,7 +356,7 @@ void Stream::ProcessCallBack()
+@@ -286,7 +329,7 @@ void Stream::ProcessCallBack()
      // Use frame time to decide how much to push
      unsigned to_mix = GetSamplesForFrame(m_sample_rate);
      m_mixer->Mix(m_buffer, to_mix);
@@ -6525,7 +6170,7 @@ index 04deefa3ea..80a0e5476f 100644
  
      return;
    }
-@@ -295,7 +365,7 @@ void Stream::ProcessCallBack()
+@@ -295,7 +338,7 @@ void Stream::ProcessCallBack()
    // Clamp to sane range
    to_mix = std::clamp(to_mix, MIN_SAMPLES, MAX_SAMPLES);
    m_mixer->Mix(m_buffer, to_mix);
@@ -6549,7 +6194,7 @@ index 4aa4f140d1..bbb9eaf72e 100644
  unsigned int GetRetroSampleRate();
  unsigned int GetActiveSampleRate();
 diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
-index 6cee24f86a..7d396455d0 100644
+index 6cee24f86a..aaceb70eda 100644
 --- a/Source/Core/DolphinLibretro/Boot.cpp
 +++ b/Source/Core/DolphinLibretro/Boot.cpp
 @@ -1,3 +1,4 @@
@@ -6605,21 +6250,7 @@ index 6cee24f86a..7d396455d0 100644
  
    // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
    Config::SetBase(Config::MAIN_SYNC_GPU,
-@@ -426,6 +450,13 @@ bool retro_load_game(const struct retro_game_info* game)
-   Config::SetBase(Config::MAIN_DPL2_DECODER, false);
-   Config::SetBase(Config::MAIN_AUDIO_LATENCY, 0);
-   Config::SetBase(Config::MAIN_AUDIO_FILL_GAPS, false);
-+#ifdef __EMSCRIPTEN__
-+  // Stretch the audio over frames that run behind real time instead of letting
-+  // it crackle (Audio.cpp PushAudioForFrame). Off by default;
-+  // globalThis.DOLPHIN_AUDIO_STRETCH = 1 turns it on.
-+  Config::SetBase(Config::MAIN_AUDIO_GRANULE_STRETCH,
-+                  WebGLDebugFlag("DOLPHIN_AUDIO_STRETCH", 0) != 0);
-+#endif
- 
-   Config::SetBase(Config::MAIN_EMULATION_SPEED,
-                      Libretro::GetOption<double>(core::EMULATION_SPEED, /*def=*/0.0));
-@@ -872,9 +903,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
+@@ -872,9 +896,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
    return retro_load_game(gc_slot);
  }
  

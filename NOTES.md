@@ -1384,3 +1384,13 @@ transitions per actor.
 - Checksums with everything on, single and dual core: fpbench `c056 bd4f`,
   psqtest `f6cd 5bc8`, transbench `9bd1 bb6b`, transbench4k `e359 36cb`,
   judgebench `6f0c 5ad3`, retbench `9a27 ac32`.
+
+## Split (2026-12-10): experimental parts moved to a branch
+
+On the user's machine the e082bec build had hiccups every few seconds even
+with the audio push off. Kept on main: the BIOS-free JoyBoot and the eased
+dynamic clock. Moved to branch `experimental-jit-audio` (= bef0130) for
+review: the return cache, repacking and the audio stretch (Mixer granule
+stretch, MAIN_AUDIO_GRANULE_STRETCH, Audio.cpp real-time push). The notes
+above describe them as they are on that branch. Tags: pre-gba-hle (8f6a2e3),
+pre-audio-toggle (e082bec), pre-split (bef0130).
