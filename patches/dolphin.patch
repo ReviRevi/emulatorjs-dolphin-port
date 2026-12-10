@@ -885,7 +885,7 @@ index fbd4a1604c..212797aca9 100644
      std::thread m_read_thread;
      Common::Flag m_read_enabled;
 diff --git a/Source/Core/Core/HW/GBACore.cpp b/Source/Core/Core/HW/GBACore.cpp
-index 98d2f4557f..2923e2500b 100644
+index 98d2f4557f..3c2eab7ba7 100644
 --- a/Source/Core/Core/HW/GBACore.cpp
 +++ b/Source/Core/Core/HW/GBACore.cpp
 @@ -5,11 +5,18 @@
@@ -943,7 +943,7 @@ index 98d2f4557f..2923e2500b 100644
    m_started = true;
    start_guard.Dismiss();
    // Notify the host and handle a dimension change if that happened after reset()
-@@ -304,6 +321,118 @@ void Core::Reset()
+@@ -304,6 +321,130 @@ void Core::Reset()
      return;
  
    m_core->reset(m_core);
@@ -1056,13 +1056,25 @@ index 98d2f4557f..2923e2500b 100644
 +              fmt::format("loader: program started ({} bytes); entry words 000:{:08x} 0C0:{:08x} "
 +                          "0C4:{:08x} 0E0:{:08x}",
 +                          program.size(), word(0), word(0xC0), word(0xC4), word(0xE0)));
++    // The program's startup code (its JoyBus entry and what it polls), to
++    // decode, and the cable registers it starts with.
++    std::string code;
++    for (u32 off = 0xE0; off < 0x1A0; off += 4)
++      code += fmt::format("{}{:08x}", (off & 0x1F) ? " " : fmt::format("\n  {:03x}:", off), word(off));
++    const u16* io = gba->memory.io;
++    JoybusLog(m_device_number + 1,
++              fmt::format("loader: startup code{}\n  joy_recv {:04x}{:04x} joy_trans {:04x}{:04x} "
++                          "joycnt {:02x} joystat {:02x}",
++                          code, io[GBA_REG(JOY_RECV_HI)], io[GBA_REG(JOY_RECV_LO)],
++                          io[GBA_REG(JOY_TRANS_HI)], io[GBA_REG(JOY_TRANS_LO)], io[GBA_REG(JOYCNT)],
++                          io[GBA_REG(JOYSTAT)]));
 +    m_log_after_start = 80;  // the GBA's own state on the next lines
 +  }
 +#endif
  }
  
  bool Core::IsStarted() const
-@@ -566,7 +695,22 @@ void Core::HandleEvent(SyncEvent event)
+@@ -566,7 +707,22 @@ void Core::HandleEvent(SyncEvent event)
    if (event.event_type != SyncEventType::RunCommand)
      return;
  
@@ -1086,7 +1098,7 @@ index 98d2f4557f..2923e2500b 100644
    {
      m_response_size =
          u8(GBASIOJOYSendCommand(&m_sio_driver, m_joybus_command, m_joybus_buffer.data()));
-@@ -575,6 +719,68 @@ void Core::HandleEvent(SyncEvent event)
+@@ -575,6 +731,68 @@ void Core::HandleEvent(SyncEvent event)
    {
      m_response_size = 0;
    }
@@ -1155,7 +1167,7 @@ index 98d2f4557f..2923e2500b 100644
  
    m_command_pending.store(false, std::memory_order_release);
    m_command_pending.notify_one();
-@@ -722,6 +928,16 @@ void Core::DoState(PointerWrap& p)
+@@ -722,6 +940,16 @@ void Core::DoState(PointerWrap& p)
    if (p.IsReadMode() && m_core->stateSize(m_core) == core_state.size())
    {
      m_core->loadState(m_core, core_state.data());
@@ -1172,7 +1184,7 @@ index 98d2f4557f..2923e2500b 100644
      if (auto host = m_host.lock())
        host->FrameEnded(m_video_buffer);
    }
-@@ -776,4 +992,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
+@@ -776,4 +1004,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
    return save_path;
  }
  }  // namespace HW::GBA

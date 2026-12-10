@@ -1421,3 +1421,11 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   kept resetting the GBA (status 08 every time): the program doesn't answer.
   The log now prints the program's entry words at start and, for 80 lines
   after, the GBA's pc, cpsr, IE/IF/IME, JOYCNT/JOYSTAT, RCNT and DISPCNT.
+- Four Swords' fourth log: entry 0E0 holds code (ldr r3,[pc,#0x70]), not a
+  branch; right after start the CPU sits in a 4-instruction loop at
+  0x02000114-0x120 with IE/IME 0, DISPCNT 0x0080 (forced blank: the white
+  screen), JOYSTAT 08 (the program wrote JOY_TRANS) and JOYCNT 01 (the
+  GameCube's resets, unhandled). The log now also dumps the startup code
+  (0xE0-0x19F) and the cable registers at start, to decode the loop. Note:
+  after the loader, JOY_RECV is 0; after the real BIOS it would still hold
+  the GameCube's last word (the echoed game code).
