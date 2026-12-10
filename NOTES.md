@@ -1354,7 +1354,10 @@ transitions per actor.
   `test-content/joyboot`: GameCube program that JoyBoots `gba.S` to port 2
   and checks every reply; rows 300 (ff = booted), 330 (status | error << 8),
   360/390 the booted program's JOY_TRANS (600DB007). Passes; GBA screen red.
-- **Audio stretch** (web): when a frame takes over 1.2 refreshes, Audio.cpp
+- **Audio stretch** (web; **off by default** since the next commit,
+  `DOLPHIN_AUDIO_STRETCH=1` turns it on: on the user's machine the build with
+  it ran in bursts, fine / slow / fine, most likely the frontend's audio sync
+  waiting on a buffer kept full): when a frame takes over 1.2 refreshes, Audio.cpp
   pushes the real time's worth (up to 3 frames) so the frontend doesn't run
   dry; the mixer's granule queue (new `MAIN_AUDIO_GRANULE_STRETCH`, on for
   the web build) replays granules while it's short, more the shorter it is,

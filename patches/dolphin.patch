@@ -6375,10 +6375,10 @@ index f9081bae93..002b77bcb8 100644
    bool m_enable_div_by_zero_exceptions = false;
  };
 diff --git a/Source/Core/DolphinLibretro/Audio.cpp b/Source/Core/DolphinLibretro/Audio.cpp
-index 04deefa3ea..2d8bc361aa 100644
+index 04deefa3ea..80a0e5476f 100644
 --- a/Source/Core/DolphinLibretro/Audio.cpp
 +++ b/Source/Core/DolphinLibretro/Audio.cpp
-@@ -1,4 +1,12 @@
+@@ -1,5 +1,14 @@
  #include <libretro.h>
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
@@ -6389,9 +6389,11 @@ index 04deefa3ea..2d8bc361aa 100644
 +#include <emscripten/threading.h>
 +#endif
  #include "Audio.h"
++#include "Common/GL/GLUtil.h"
  #include "Common/Logging/Log.h"
  #include "Common/Thread.h"
-@@ -13,6 +21,37 @@ namespace Audio
+ #include "Core/Config/MainSettings.h"
+@@ -13,6 +22,37 @@ namespace Audio
  {
  retro_audio_sample_batch_t batch_cb = nullptr;
  
@@ -6429,7 +6431,7 @@ index 04deefa3ea..2d8bc361aa 100644
  static std::atomic<bool> g_buf_support{false};
  static std::atomic<unsigned> g_buf_occupancy{0};
  static std::atomic<bool> g_buf_underrun{false};
-@@ -176,20 +215,20 @@ void Stream::Update(unsigned int num_samples)
+@@ -176,20 +216,20 @@ void Stream::Update(unsigned int num_samples)
  
    // First push the minimum threshold block
    m_mixer->Mix(m_buffer, MIN_SAMPLES);
@@ -6453,7 +6455,7 @@ index 04deefa3ea..2d8bc361aa 100644
    }
  }
  
-@@ -208,14 +247,14 @@ void Stream::MixAndPush(unsigned int num_samples)
+@@ -208,14 +248,14 @@ void Stream::MixAndPush(unsigned int num_samples)
    while (avail >= MAX_SAMPLES)
    {
      m_mixer->Mix(m_buffer, MAX_SAMPLES);
@@ -6470,7 +6472,7 @@ index 04deefa3ea..2d8bc361aa 100644
    }
    else if (avail > 0)
    {
-@@ -226,6 +265,13 @@ void Stream::MixAndPush(unsigned int num_samples)
+@@ -226,6 +266,13 @@ void Stream::MixAndPush(unsigned int num_samples)
  // Per frame sync: each field's samples go to the frontend from the CPU thread as the field ends,
  void Stream::NewField()
  {
@@ -6484,19 +6486,24 @@ index 04deefa3ea..2d8bc361aa 100644
    PushAudioForFrame();
  }
  
-@@ -248,6 +294,24 @@ void Stream::PushAudioForFrame()
+@@ -248,6 +295,29 @@ void Stream::PushAudioForFrame()
  
    samples_for_frame = std::clamp(samples_for_frame, MIN_SAMPLES, MAX_SAMPLES);
  
 +#ifdef __EMSCRIPTEN__
 +  // Behind real time (the frame took clearly longer than a refresh): hand the
-+  // frontend the real time's worth, or its buffer runs dry and crackles. The
-+  // mixer stretches the frame's samples over it (MAIN_AUDIO_GRANULE_STRETCH).
-+  // Capped at three frames: after a long hitch the frontend just catches up.
++  // frontend the real time's worth so its buffer doesn't run dry and crackle;
++  // the mixer stretches the frame's samples over it (MAIN_AUDIO_GRANULE_STRETCH,
++  // set from the same switch in Boot.cpp). Capped at three frames.
++  // Off by default; globalThis.DOLPHIN_AUDIO_STRETCH = 1 turns it on.
++  // Suspected of making the game run in bursts (the frontend's audio sync
++  // waiting on a buffer kept full, slowing frames further, which pushes more
++  // audio still).
++  static const bool stretch = WebGLDebugFlag("DOLPHIN_AUDIO_STRETCH", 0) != 0;
 +  static double last_push_ms = 0.0;
 +  const double now_ms = emscripten_get_now();
 +  const double frame_ms = 1000.0 / frame_rate;
-+  if (last_push_ms > 0.0)
++  if (stretch && last_push_ms > 0.0)
 +  {
 +    const double elapsed_ms = std::min(now_ms - last_push_ms, 3.0 * frame_ms);
 +    if (elapsed_ms > 1.2 * frame_ms)
@@ -6509,7 +6516,7 @@ index 04deefa3ea..2d8bc361aa 100644
    MixAndPush(samples_for_frame);
  }
  
-@@ -286,7 +350,7 @@ void Stream::ProcessCallBack()
+@@ -286,7 +356,7 @@ void Stream::ProcessCallBack()
      // Use frame time to decide how much to push
      unsigned to_mix = GetSamplesForFrame(m_sample_rate);
      m_mixer->Mix(m_buffer, to_mix);
@@ -6518,7 +6525,7 @@ index 04deefa3ea..2d8bc361aa 100644
  
      return;
    }
-@@ -295,7 +359,7 @@ void Stream::ProcessCallBack()
+@@ -295,7 +365,7 @@ void Stream::ProcessCallBack()
    // Clamp to sane range
    to_mix = std::clamp(to_mix, MIN_SAMPLES, MAX_SAMPLES);
    m_mixer->Mix(m_buffer, to_mix);
@@ -6542,7 +6549,7 @@ index 4aa4f140d1..bbb9eaf72e 100644
  unsigned int GetRetroSampleRate();
  unsigned int GetActiveSampleRate();
 diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
-index 6cee24f86a..eef49a81ef 100644
+index 6cee24f86a..7d396455d0 100644
 --- a/Source/Core/DolphinLibretro/Boot.cpp
 +++ b/Source/Core/DolphinLibretro/Boot.cpp
 @@ -1,3 +1,4 @@
@@ -6598,19 +6605,21 @@ index 6cee24f86a..eef49a81ef 100644
  
    // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
    Config::SetBase(Config::MAIN_SYNC_GPU,
-@@ -426,6 +450,11 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -426,6 +450,13 @@ bool retro_load_game(const struct retro_game_info* game)
    Config::SetBase(Config::MAIN_DPL2_DECODER, false);
    Config::SetBase(Config::MAIN_AUDIO_LATENCY, 0);
    Config::SetBase(Config::MAIN_AUDIO_FILL_GAPS, false);
 +#ifdef __EMSCRIPTEN__
-+  // In the browser the emulation can fall behind real time: stretch the audio
-+  // over the gap rather than letting it crackle (Audio.cpp PushAudioForFrame).
-+  Config::SetBase(Config::MAIN_AUDIO_GRANULE_STRETCH, true);
++  // Stretch the audio over frames that run behind real time instead of letting
++  // it crackle (Audio.cpp PushAudioForFrame). Off by default;
++  // globalThis.DOLPHIN_AUDIO_STRETCH = 1 turns it on.
++  Config::SetBase(Config::MAIN_AUDIO_GRANULE_STRETCH,
++                  WebGLDebugFlag("DOLPHIN_AUDIO_STRETCH", 0) != 0);
 +#endif
  
    Config::SetBase(Config::MAIN_EMULATION_SPEED,
                       Libretro::GetOption<double>(core::EMULATION_SPEED, /*def=*/0.0));
-@@ -872,9 +901,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
+@@ -872,9 +903,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
    return retro_load_game(gc_slot);
  }
  
