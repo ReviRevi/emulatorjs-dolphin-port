@@ -1429,3 +1429,15 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   (0xE0-0x19F) and the cable registers at start, to decode the loop. Note:
   after the loader, JOY_RECV is 0; after the real BIOS it would still hold
   the GameCube's last word (the echoed game code).
+- Four Swords without a BIOS, found: its JoyBus entry trades the game code
+  with the GameCube itself (posts header 0ACh in JOY_TRANS, waits for JOYCNT
+  flags == exactly 4 (read), acks, == exactly 2 (written back), acks, checks
+  JOY_RECV against it, then unpacks its payload with SWI 11h and jumps). The
+  loader had been doing that exchange on the program's behalf, so the program
+  waited for a read that never came and the GameCube gave up and reset it.
+  Now the loader stops once the GameCube has read the proof and starts the
+  program with clean cable registers (JOYCNT/JOYSTAT/JOY_* = 0); everything
+  after goes through mGBA's real JoyBus. The joyboot test program does the
+  same exchange (own code, strict JOYCNT checks): PASS, and the state-load
+  test PASS. "Program running" (state load) now checks the 0C0h branch, since
+  Four Swords' 0E0h entry is a load, not a branch.
