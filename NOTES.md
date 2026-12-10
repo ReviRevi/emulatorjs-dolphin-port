@@ -1396,3 +1396,9 @@ above describe them as they are on that branch. Tags: pre-gba-hle (8f6a2e3),
 pre-audio-toggle (e082bec), pre-split (bef0130).
 - (later the same day) The return cache is back on main, as on the branch
   (`DOLPHIN_WASM_JIT_RETCACHE=0` turns it off). Restore tag: pre-retcache.
+- GBA JoyBus log: `DOLPHIN_GBA_LOG=1` (read on the main thread at game load:
+  the page's globals aren't visible to the GBA threads) prints each GBA's
+  JoyBus commands, bytes and replies, repeats folded, the first 3000 lines per
+  GBA; `EJS_emulator.Module._dolphin_gba_log()` prints the whole log at once
+  from the page. For comparing a game's exchange with the real BIOS and with
+  JoyBootHLE (Four Swords Adventures sees the GBAs but never starts them).
