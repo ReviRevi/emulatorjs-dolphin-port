@@ -1167,6 +1167,20 @@ export class Netplay {
                 this._dlog("[NETPLAY HOST] Added", t.kind, "track to peer connection, enabled:", t.enabled, "readyState:", t.readyState);
             });
 
+            // A second, small video for this guest alone, if the page has one
+            // (the arcade: their Game Boy Advance's screen, so each player sees
+            // the game and only their own GBA). window.EJS_netplayGuestVideo(port)
+            // -> MediaStreamTrack or null; port: the guest's controller port (1-3).
+            if (typeof window.EJS_netplayGuestVideo === "function") {
+                try {
+                    const own = window.EJS_netplayGuestVideo(this.slotFor(peerId));
+                    if (own) {
+                        pc.addTrack(own, new MediaStream([own]));
+                        this._dlog("[NETPLAY HOST] Added the guest's own video for port", this.slotFor(peerId) + 1);
+                    }
+                } catch (e) { console.warn("[NETPLAY HOST] guest video:", e); }
+            }
+
             this._preferH264(pc);
 
             try {
@@ -1278,6 +1292,16 @@ export class Netplay {
             }
 
             if (t.kind === "video") {
+                // The host's game comes first; a second stream after it is for
+                // this guest alone (see EJS_netplayGuestVideo): to the page.
+                const sid = (e.streams && e.streams[0]) ? e.streams[0].id : "";
+                if (this.mainStreamId && sid && sid !== this.mainStreamId) {
+                    const own = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([t]);
+                    this.guestOwnStream = own;
+                    try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(own); } catch (err) {}
+                    return;
+                }
+                if (sid) this.mainStreamId = sid;
                 gotStream = true;
                 clearTimeout(streamTimeout);
                 // The track arrives with the host's offer, before any network
@@ -1560,6 +1584,12 @@ export class Netplay {
             if (pcs[key] && pcs[key].pc) { try { pcs[key].pc.close(); } catch (e) {} }
         }
         this.peerConnections = {};
+
+        this.mainStreamId = null;
+        if (this.guestOwnStream) {
+            this.guestOwnStream = null;
+            try { if (typeof window.EJS_onNetplayGuestVideo === "function") window.EJS_onNetplayGuestVideo(null); } catch (e) {}
+        }
 
         if (this.video) {
             try { this.video.srcObject = null; } catch (e) {}

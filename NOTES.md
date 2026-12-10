@@ -1226,3 +1226,43 @@ Xenia, with its JIT swapped for ahead-of-time code):
   function), taken to whole functions.
 - Per-game packs built offline would be faster still but contain the game's
   code: never shared through the cloud.
+
+## Game Boy Advances on the link cable (branch gba-host)
+
+For GameCube ↔ GBA games (Four Swords Adventures, Crystal Chronicles, the
+Tingle Tuner): Dolphin's own integrated GBAs (its mGBA, `-DUSE_MGBA=ON` in
+`scripts/build.sh`), one per controller port set to the new controller type
+"Game Boy Advance (link cable)". New in the patch:
+
+- `DolphinLibretro/GBALink.cpp`: Dolphin's GBA host interface (the libretro
+  fork returned none, so no GBA ever showed a screen). Each finished GBA frame
+  is copied into a per-port buffer the page reads out of the core's memory.
+  Exports (`EMSCRIPTEN_KEEPALIVE`):
+  - `dolphin_gba_port(port, on)`: port 0-3 becomes a GBA (or a controller)
+  - `dolphin_gba_port_is(port)`: whether a GBA is in it now
+  - `dolphin_gba_rom(port, path)`: a cartridge for it (none: the game sends
+    the GBA its program over the cable)
+  - `dolphin_gba_screen(port)`: `{ u32 frame, width, height; RGBA pixels[240*160] }`
+- `Input.cpp`: the GBA controller type (the port's RetroPad is the GBA's
+  B, A, L, R, Select, Start and D-pad); a port that's already a GBA (a save
+  state put it there) keeps its GBA running.
+- `Boot.cpp`: the GBA BIOS is `<system>/gba_bios.bin` (the page writes it
+  there; each GBA reads it as it starts); no cartridges by default.
+- `Externals/mGBA/CMakeLists.txt`: `_GNU_SOURCE` for Emscripten (strtof_l).
+- `emulatorjs.patch` (netplay.js): the host adds a second, small video to
+  each guest's connection if the page offers one
+  (`window.EJS_netplayGuestVideo(player)`, player 1-3 = ports 2-4); the guest
+  hands it to the page (`window.EJS_onNetplayGuestVideo(stream)`). The arcade
+  sends each guest only their own GBA's screen this way.
+
+Tested here (headless Chrome, colorbars.dol): a GBA in port 2 runs a test
+ROM at ~57 fps with its screen read out; player 2's buttons drive it and
+player 1's don't; over netplay the guest got the 240x160 stream of their GBA
+and its colour followed their button presses; a save state with a GBA loads
+when the GBA is already plugged in (Dolphin rejects a state whose SI devices
+differ, so the arcade plugs last time's GBAs in before resuming).
+
+Not tested: a real GBA BIOS with a real game (needs the user's). The
+Cult-of-GBA open-source BIOS can't stand in: it has no JoyBus/multiboot
+receive (its MultiBoot call is a stub and reset always jumps to the
+cartridge), so it can't boot what the GameCube sends.

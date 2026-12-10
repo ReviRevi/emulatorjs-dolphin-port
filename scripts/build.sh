@@ -23,13 +23,14 @@ python3 "$REPO_DIR/scripts/gen_wgpu_embed.py" "$WORK/dolphin" "$NAGA_DIR/package
 # 1. Dolphin -> static wasm libraries
 cd "$WORK/dolphin"
 mkdir -p build-wasm && cd build-wasm
-if [ ! -f build.ninja ]; then
-  emcmake cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DLIBRETRO=ON -DENABLE_GENERIC=ON -DENABLE_HEADLESS=ON \
-    -DENABLE_VULKAN=OFF -DENABLE_X11=OFF -DENABLE_EGL=OFF -DENABLE_HWDB=OFF \
-    -DUSE_MGBA=OFF -DENABLE_LTO=OFF -DUSE_SYSTEM_LIBS=OFF -DWITH_OPTIM=OFF \
-    -DCMAKE_C_FLAGS="-pthread" -DCMAKE_CXX_FLAGS="-pthread"
-fi
+# Configured every time (quick when nothing changed), so a build folder made
+# before an option changed picks it up. USE_MGBA: Game Boy Advances on the
+# link cable (Dolphin's own mGBA; DolphinLibretro/GBALink.cpp).
+emcmake cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLIBRETRO=ON -DENABLE_GENERIC=ON -DENABLE_HEADLESS=ON \
+  -DENABLE_VULKAN=OFF -DENABLE_X11=OFF -DENABLE_EGL=OFF -DENABLE_HWDB=OFF \
+  -DUSE_MGBA=ON -DENABLE_LTO=OFF -DUSE_SYSTEM_LIBS=OFF -DWITH_OPTIM=OFF \
+  -DCMAKE_C_FLAGS="-pthread" -DCMAKE_CXX_FLAGS="-pthread" >/dev/null
 ninja -j"$JOBS" dolphin_libretro
 
 # 2. Merge every static lib into one archive (what EmulatorJS's RetroArch links)
