@@ -1416,3 +1416,8 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   without a BIOS: the loader boots test-content/joyboot's program.
 - Later idea (user): a splash screen for the BIOS-less GBA, like the real
   BIOS's boot logo, while it waits.
+- Four Swords' third log: the whole JoyBoot went through (33440 bytes, CRC
+  e0b1 = e0b1, proof and game code accepted, program started), then the game
+  kept resetting the GBA (status 08 every time): the program doesn't answer.
+  The log now prints the program's entry words at start and, for 80 lines
+  after, the GBA's pc, cpsr, IE/IF/IME, JOYCNT/JOYSTAT, RCNT and DISPCNT.

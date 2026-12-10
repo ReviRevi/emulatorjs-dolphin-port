@@ -885,7 +885,7 @@ index fbd4a1604c..212797aca9 100644
      std::thread m_read_thread;
      Common::Flag m_read_enabled;
 diff --git a/Source/Core/Core/HW/GBACore.cpp b/Source/Core/Core/HW/GBACore.cpp
-index 98d2f4557f..d0a849f81d 100644
+index 98d2f4557f..2923e2500b 100644
 --- a/Source/Core/Core/HW/GBACore.cpp
 +++ b/Source/Core/Core/HW/GBACore.cpp
 @@ -5,11 +5,18 @@
@@ -943,7 +943,7 @@ index 98d2f4557f..d0a849f81d 100644
    m_started = true;
    start_guard.Dismiss();
    // Notify the host and handle a dimension change if that happened after reset()
-@@ -304,6 +321,107 @@ void Core::Reset()
+@@ -304,6 +321,118 @@ void Core::Reset()
      return;
  
    m_core->reset(m_core);
@@ -1046,12 +1046,23 @@ index 98d2f4557f..d0a849f81d 100644
 +               program.size());
 +#ifdef __EMSCRIPTEN__
 +  if (s_joybus_log_lines.load(std::memory_order_relaxed))
-+    JoybusLog(m_device_number + 1, fmt::format("loader: program started ({} bytes)", program.size()));
++  {
++    auto word = [&](u32 off) {
++      u32 w;
++      std::memcpy(&w, ewram + off, 4);
++      return w;
++    };
++    JoybusLog(m_device_number + 1,
++              fmt::format("loader: program started ({} bytes); entry words 000:{:08x} 0C0:{:08x} "
++                          "0C4:{:08x} 0E0:{:08x}",
++                          program.size(), word(0), word(0xC0), word(0xC4), word(0xE0)));
++    m_log_after_start = 80;  // the GBA's own state on the next lines
++  }
 +#endif
  }
  
  bool Core::IsStarted() const
-@@ -566,7 +684,22 @@ void Core::HandleEvent(SyncEvent event)
+@@ -566,7 +695,22 @@ void Core::HandleEvent(SyncEvent event)
    if (event.event_type != SyncEventType::RunCommand)
      return;
  
@@ -1075,7 +1086,7 @@ index 98d2f4557f..d0a849f81d 100644
    {
      m_response_size =
          u8(GBASIOJOYSendCommand(&m_sio_driver, m_joybus_command, m_joybus_buffer.data()));
-@@ -575,6 +708,55 @@ void Core::HandleEvent(SyncEvent event)
+@@ -575,6 +719,68 @@ void Core::HandleEvent(SyncEvent event)
    {
      m_response_size = 0;
    }
@@ -1108,6 +1119,19 @@ index 98d2f4557f..d0a849f81d 100644
 +      line += fmt::format(" {:02x}", m_joybus_buffer[i]);
 +    if (m_response_size == 0)
 +      line += " (no reply)";
++    if (!log_hle && m_log_after_start > 0)
++    {
++      // Is the program running? Where its CPU is, its interrupts, its cable
++      // registers and display (forced blank: a white screen).
++      auto* gba = static_cast<::GBA*>(m_core->board);
++      const u16* io = gba->memory.io;
++      line += fmt::format("  {{pc {:08x} cpsr {:08x} ie {:04x} if {:04x} ime {} joycnt {:02x} "
++                          "joystat {:02x} rcnt {:04x} dispcnt {:04x}}}",
++                          gba->cpu->gprs[ARM_PC], gba->cpu->cpsr.packed, io[GBA_REG(IE)],
++                          io[GBA_REG(IF)], io[GBA_REG(IME)], io[GBA_REG(JOYCNT)],
++                          io[GBA_REG(JOYSTAT)], io[GBA_REG(RCNT)], io[GBA_REG(DISPCNT)]);
++      m_log_after_start--;
++    }
 +    line += log_hle ? fmt::format("  [loader, phase {}{}]", int(m_joyboot.GetPhase()),
 +                                  m_joyboot.Note().empty() ? "" : ", " + m_joyboot.Note()) :
 +                      fmt::format("  [link {}]", m_link_enabled ? "on" : "off");
@@ -1131,7 +1155,7 @@ index 98d2f4557f..d0a849f81d 100644
  
    m_command_pending.store(false, std::memory_order_release);
    m_command_pending.notify_one();
-@@ -722,6 +904,16 @@ void Core::DoState(PointerWrap& p)
+@@ -722,6 +928,16 @@ void Core::DoState(PointerWrap& p)
    if (p.IsReadMode() && m_core->stateSize(m_core) == core_state.size())
    {
      m_core->loadState(m_core, core_state.data());
@@ -1148,7 +1172,7 @@ index 98d2f4557f..d0a849f81d 100644
      if (auto host = m_host.lock())
        host->FrameEnded(m_video_buffer);
    }
-@@ -776,4 +968,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
+@@ -776,4 +992,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
    return save_path;
  }
  }  // namespace HW::GBA
@@ -1168,7 +1192,7 @@ index 98d2f4557f..d0a849f81d 100644
 +#endif
  #endif  // HAS_LIBMGBA
 diff --git a/Source/Core/Core/HW/GBACore.h b/Source/Core/Core/HW/GBACore.h
-index 6b1934f71c..6b3745104e 100644
+index 6b1934f71c..8dbaa93ae0 100644
 --- a/Source/Core/Core/HW/GBACore.h
 +++ b/Source/Core/Core/HW/GBACore.h
 @@ -22,6 +22,7 @@
@@ -1201,7 +1225,7 @@ index 6b1934f71c..6b3745104e 100644
    bool LoadSave(const char* save_path);
  
    void SetSIODriver();
-@@ -153,6 +162,15 @@ private:
+@@ -153,6 +162,16 @@ private:
    u16 m_keys = 0;
    bool m_link_enabled = false;
    bool m_force_disconnect = false;
@@ -1214,6 +1238,7 @@ index 6b1934f71c..6b3745104e 100644
 +  std::string m_log_last;
 +  int m_log_repeats = 0;
 +  int m_log_skipped = 0;
++  int m_log_after_start = 0;
  
    std::weak_ptr<GBAHostInterface> m_host;
  
