@@ -1266,3 +1266,36 @@ Not tested: a real GBA BIOS with a real game (needs the user's). The
 Cult-of-GBA open-source BIOS can't stand in: it has no JoyBus/multiboot
 receive (its MultiBoot call is a stub and reset always jumps to the
 cartridge), so it can't boot what the GameCube sends.
+
+## Dynamic CPU clock (on by default)
+
+When the emulated CPU can't finish a frame within a display refresh, the core
+steps Dolphin's CPU clock override down (5-15 points at a time, about as
+much as frames are over, floor 70%); with room to spare (frames under 80% of
+a refresh for two seconds) it steps back up by 5. Games that need the full
+clock then slow down internally instead of the whole thing stuttering.
+
+- Timing: each frame from its kick (`DoFrameStep`) to its end, stamped on the
+  CPU thread in `Callback_NewField` (`dolphin_frame_step_end_ms`), so time
+  spent waiting for the display doesn't count; single core times
+  `RunSingleFrame`. Decisions on half-second windows (median frame time),
+  acting on two-second averages.
+- A step down is judged over the two seconds after it (skipping the first
+  half second): if frames didn't get at least 6% faster (the GPU or the
+  browser was the limit, not the CPU), it's undone and not tried again for
+  10 s, doubling to 80 s while it keeps not helping.
+- Off when the clock is fixed: `DOLPHIN_CPU_CLOCK`, or the core option.
+- Page globals (emulator frame, before the game starts):
+  `DOLPHIN_DYNAMIC_CLOCK = 0` off; `DOLPHIN_DYNAMIC_CLOCK_MIN` floor
+  (default 70); `DOLPHIN_DYNAMIC_CLOCK_LOG` 1 changes / 2 every window;
+  `DOLPHIN_DYNAMIC_CLOCK_TARGET` (tenths of a ms) a frame-time goal for tests.
+- `dolphin_cpu_clock()` (percent) and `dolphin_dynamic_clock(what)` (0 last
+  window's frame time in tenths of a ms, 1 on, 2 changes made, 3 wanted clock)
+  for the arcade's stats overlay.
+
+Tested here (2 vCPU, software WebGL, single core): fpbench (CPU-bound,
+~35 ms frames) went to 70% with frames at ~17-25 ms; cpubench and colorbars
+(frames well under a refresh) stay at 100%. This box is too noisy to tune
+the judging threshold (frame medians swing ±25% at a fixed clock): real
+hardware in dual core, where frames exclude the GPU's time, should be much
+steadier. Tune on real games with the stats overlay.

@@ -614,22 +614,29 @@ index 5761687b95..dc4a1c8f72 100644
  PRIVATE
    FatFs
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
-index 4f70022221..7cce034077 100644
+index 4f70022221..749e790016 100644
 --- a/Source/Core/Core/Core.cpp
 +++ b/Source/Core/Core/Core.cpp
-@@ -3,6 +3,11 @@
+@@ -3,6 +3,18 @@
  
  #include "Core/Core.h"
  
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
 +#include <emscripten/threading.h>
++#include <atomic>
++// When the last frame step ended (emscripten_get_now(), ms), stamped on the
++// CPU thread in Callback_NewField: the libretro frontend times frames with it
++// (DolphinLibretro/Main.cpp, dynamic CPU clock).
++extern "C" {
++std::atomic<double> dolphin_frame_step_end_ms{0.0};
++}
 +#endif
 +
  #include <algorithm>
  #include <atomic>
  #include <functional>
-@@ -456,6 +461,17 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
+@@ -456,6 +468,17 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
  
      CPUSetInitialExecutionState(system);
  
@@ -647,7 +654,7 @@ index 4f70022221..7cce034077 100644
      system.GetCPU().Run();
  
      system.GetPowerPC().InjectExternalCPUCore(nullptr);
-@@ -951,8 +967,19 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
+@@ -951,8 +974,19 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
    if (wait_for_completion)
    {
      // Periodically yield to the UI thread, so we don't deadlock.
@@ -667,6 +674,16 @@ index 4f70022221..7cce034077 100644
    }
  #endif
  }
+@@ -995,6 +1029,9 @@ void Callback_NewField(Core::System& system)
+ #endif
+     {
+       s_frame_step = false;
++#ifdef __EMSCRIPTEN__
++      dolphin_frame_step_end_ms.store(emscripten_get_now(), std::memory_order_release);
++#endif
+       system.GetCPU().Break();
+       NotifyStateChanged(Core::GetState(system));
+     }
 diff --git a/Source/Core/Core/FifoPlayer/FifoPlayer.cpp b/Source/Core/Core/FifoPlayer/FifoPlayer.cpp
 index f0c62d4e3f..158d4ace01 100644
 --- a/Source/Core/Core/FifoPlayer/FifoPlayer.cpp
@@ -6316,11 +6333,12 @@ index ec40f3c8ba..32ef69c744 100644
  bool UsesVRMotion(unsigned port);
  // Accelerometer in m/s^2 and gyroscope in rad/s about the remote's axes (+X left, +Y back,
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..0bfc2d994d 100644
+index 97ba667a1e..9189dc59d2 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
-@@ -1,4 +1,12 @@
+@@ -1,4 +1,13 @@
 -
++#include <algorithm>
 +#include <atomic>
 +#include <functional>
 +
@@ -6333,7 +6351,7 @@ index 97ba667a1e..0bfc2d994d 100644
  #include <cmath>
  #include <cstdint>
  #include <libretro.h>
-@@ -25,6 +33,8 @@
+@@ -25,6 +34,8 @@
  #include "Core/Config/SYSCONFSettings.h"
  #include "Core/ConfigManager.h"
  #include "Core/Core.h"
@@ -6342,7 +6360,7 @@ index 97ba667a1e..0bfc2d994d 100644
  #include "Core/GeckoCode.h"
  #include "Core/GeckoCodeConfig.h"
  #include "Core/HW/CPU.h"
-@@ -149,6 +159,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
+@@ -149,6 +160,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
  
  void retro_init(void)
  {
@@ -6355,7 +6373,7 @@ index 97ba667a1e..0bfc2d994d 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +258,156 @@ void retro_reset(void)
+@@ -242,8 +259,390 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -6380,6 +6398,240 @@ index 97ba667a1e..0bfc2d994d 100644
 +  static const int v = WebGLDebugFlag("DOLPHIN_PIPELINE_FRAMES", 0);
 +  return v != 0;
 +}
++// Dynamic CPU clock: when the emulated CPU can't finish a frame in a display
++// refresh, step its clock down a little (Dolphin's clock override: less
++// emulated CPU work per frame, so the game slows down internally instead of
++// everything stuttering); when there's room again, step it back up.
++//   globalThis.DOLPHIN_DYNAMIC_CLOCK = 0      off (fixed 100%, or DOLPHIN_CPU_CLOCK)
++//   globalThis.DOLPHIN_DYNAMIC_CLOCK_MIN = 70 the lowest it goes (percent)
++//   globalThis.DOLPHIN_DYNAMIC_CLOCK_LOG = 1  log each change (2: every half second)
++//   globalThis.DOLPHIN_DYNAMIC_CLOCK_TARGET = <tenths of a ms>: a frame-time
++//     goal other than the display's (testing)
++// Each frame is timed from its kick (DoFrameStep) to its end (the CPU thread
++// stamps dolphin_frame_step_end_ms), so frames waiting on the display don't
++// count. A step down that doesn't make frames faster (the GPU or the browser
++// was the limit) is undone and not tried again for a while (10 s, doubling
++// up to 80 s while it keeps not helping).
++// When the last frame step ended (emscripten_get_now(), ms), stamped on the
++// CPU thread in Core.cpp's Callback_NewField.
++extern "C" std::atomic<double> dolphin_frame_step_end_ms;
++namespace DynamicClock
++{
++constexpr int WINDOW = 30;            // frames per decision (half a second)
++static int s_percent = 100;           // the clock now
++static int s_pending = 100;           // to apply at the next frame boundary
++static double s_last_kick = 0;
++static float s_samples[WINDOW];
++static int s_count = 0;
++static int s_cooldown = 0;
++static double s_trial_before = 0;     // a step down being judged: frame time before it
++static int s_trial_from = 0;
++static int s_trial_stage = 0;         // 0: none; then windows since the step down
++static int s_failures = 0;            // step downs in a row that didn't help
++static double s_last_window = 0;      // the last decision's frame time (ms)
++static int s_changes = 0;
++
++static bool Enabled()
++{
++  static const int on = WebGLDebugFlag("DOLPHIN_DYNAMIC_CLOCK", 1);
++  static const int fixed = WebGLDebugFlag("DOLPHIN_CPU_CLOCK", 100);
++  if (!on || (fixed > 0 && fixed != 100) || Libretro::FrameTiming::IsFastForwarding())
++    return false;
++  // A clock the player set (the core option) wins.
++  return std::fabs(Libretro::Options::GetCached<double>(Libretro::Options::core::CPU_CLOCK_RATE, 1.0) - 1.0) < 0.001;
++}
++
++static int Floor()
++{
++  static const int f = std::clamp(WebGLDebugFlag("DOLPHIN_DYNAMIC_CLOCK_MIN", 70), 30, 100);
++  return f;
++}
++
++static void Set(int pct, double frame_ms, double target_ms, const char* why)
++{
++  s_pending = std::clamp(pct, Floor(), 100);
++  static const int log = WebGLDebugFlag("DOLPHIN_DYNAMIC_CLOCK_LOG", 0);
++  if (log && s_pending != s_percent)
++    printf("[dolphin] CPU clock %d%% -> %d%% (%s; frames %.1f ms of %.1f)\n", s_percent, s_pending, why,
++           frame_ms, target_ms);
++}
++
++// A window's frame time: its median (a shader compile or a hitch doesn't decide).
++static double WindowTime()
++{
++  float v[WINDOW];
++  std::copy(s_samples, s_samples + WINDOW, v);
++  std::nth_element(v, v + WINDOW / 2, v + WINDOW);
++  return v[WINDOW / 2];
++}
++
++// The last few windows' times, newest last.
++constexpr int HISTORY = 4;            // two seconds
++static double s_history[HISTORY];
++static int s_history_n = 0;
++static double HistoryMean()
++{
++  double sum = 0;
++  for (int i = 0; i < s_history_n; i++)
++    sum += s_history[i];
++  return s_history_n ? sum / s_history_n : 0;
++}
++static void Remember(double t)
++{
++  if (s_history_n == HISTORY)
++  {
++    std::copy(s_history + 1, s_history + HISTORY, s_history);
++    s_history_n--;
++  }
++  s_history[s_history_n++] = t;
++}
++
++static void Decide(double target_ms)
++{
++  const double t = WindowTime();
++  s_last_window = t;
++  static const int log = WebGLDebugFlag("DOLPHIN_DYNAMIC_CLOCK_LOG", 0);
++  if (log >= 2)
++    printf("[dolphin] CPU clock %d%%: frames %.1f ms of %.1f\n", s_percent, t, target_ms);
++  if (s_cooldown > 0)
++    s_cooldown--;
++  if (s_trial_stage > 0)
++  {
++    // Judging the last step down over two seconds of frames after it (the
++    // first half second is the switch-over): they must be clearly faster
++    // than the two seconds before it.
++    if (++s_trial_stage == 2)
++      return;  // the switch-over
++    Remember(t);
++    if (s_trial_stage < 2 + HISTORY)
++      return;
++    const double after = HistoryMean();
++    s_trial_stage = 0;
++    if (after > s_trial_before * 0.94)
++    {
++      // Wait before trying again: 10 s, then 20, 40, 80 if it keeps not helping.
++      Set(s_trial_from, after, target_ms, "no faster: not the CPU");
++      s_cooldown = 20 << std::min(s_failures, 3);
++      s_failures++;
++      s_history_n = 0;
++      return;
++    }
++    s_failures = 0;
++    // Still behind: the next step can follow right away.
++  }
++  else
++  {
++    Remember(t);
++  }
++  if (s_history_n < HISTORY)
++    return;
++  const double recent = HistoryMean();
++  if (recent > target_ms * 1.06 && s_cooldown == 0 && s_percent > Floor())
++  {
++    // Down about as much as the frames are over, 5-15 points at a time.
++    const int want = static_cast<int>(s_percent * target_ms / recent * 0.98);
++    const int next = std::clamp(want, s_percent - 15, s_percent - 5);
++    s_trial_before = recent;
++    s_trial_from = s_percent;
++    s_trial_stage = 1;
++    s_history_n = 0;
++    Set(next, recent, target_ms, "behind");
++  }
++  else if (recent < target_ms * 0.80 && s_percent < 100)
++  {
++    s_history_n = 0;
++    Set(s_percent + 5, recent, target_ms, "room to spare");
++  }
++}
++
++static void Sample(double ms)
++{
++  s_samples[s_count++] = static_cast<float>(ms);
++  if (s_count == WINDOW)
++  {
++    s_count = 0;
++    const double rate = Libretro::g_core_refresh_rate > 1.0 ? Libretro::g_core_refresh_rate : 60.0;
++    static const int test_target = WebGLDebugFlag("DOLPHIN_DYNAMIC_CLOCK_TARGET", 0);
++    Decide(test_target > 0 ? test_target / 10.0 : 1000.0 / rate);
++  }
++}
++
++// A new clock goes in between frames (the CPU thread parked).
++static void Apply()
++{
++  if (s_pending == s_percent)
++    return;
++  s_percent = s_pending;
++  s_changes++;
++  Config::SetCurrent(Config::MAIN_OVERCLOCK, s_percent / 100.0f);
++  Config::SetCurrent(Config::MAIN_OVERCLOCK_ENABLE, s_percent != 100);
++  s_count = 0;  // judge the new clock on its own frames
++}
++
++// Off (or a fixed clock set): forget it all; the clock is left to that.
++static bool CheckEnabled()
++{
++  if (Enabled())
++    return true;
++  if (s_percent != 100 && s_percent == s_pending)
++  {
++    s_percent = s_pending = 100;
++    s_trial_before = 0;
++    s_trial_stage = 0;
++  }
++  s_count = 0;
++  s_history_n = 0;
++  s_last_kick = 0;
++  return false;
++}
++
++// Dual core: called on the browser's thread right before each frame is
++// kicked (the CPU thread parked at a frame boundary): times the frame that
++// just ended, from its kick to its end, and applies a new clock between frames.
++static void BeforeKick(double now_ms)
++{
++  if (!CheckEnabled())
++    return;
++  const double end = dolphin_frame_step_end_ms.load(std::memory_order_acquire);
++  if (s_last_kick > 0 && end > s_last_kick)
++    Sample(end - s_last_kick);
++  s_last_kick = now_ms;
++  Apply();
++}
++
++// Single core: the frame runs inside retro_run, timed around the call.
++static bool BeforeSingleFrame()
++{
++  if (!CheckEnabled())
++    return false;
++  Apply();
++  return true;
++}
++}  // namespace DynamicClock
++
++// What the dynamic clock sees (stats overlay, tests): 0 the last half
++// second's frame time in tenths of a ms, 1 whether it's on, 2 how many
++// times it changed the clock, 3 the clock it wants.
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_dynamic_clock(int what)
++{
++  switch (what)
++  {
++  case 0: return static_cast<int>(DynamicClock::s_last_window * 10.0);
++  case 1: return DynamicClock::Enabled() ? 1 : 0;
++  case 2: return DynamicClock::s_changes;
++  case 3: return DynamicClock::s_pending;
++  }
++  return -1;
++}
++
++// The emulated CPU's clock now, in percent (the arcade's stats overlay).
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_cpu_clock()
++{
++  if (Config::Get(Config::MAIN_OVERCLOCK_ENABLE))
++    return static_cast<int>(Config::Get(Config::MAIN_OVERCLOCK) * 100.0f + 0.5f);
++  return 100;
++}
++
 +// Ends a pipelined frame the CPU thread is still running (before save states,
 +// unloading, ...), so those see the CPU parked at a frame boundary as before.
 +extern "C" void LibretroFinishFrameInFlight()
@@ -6512,7 +6764,7 @@ index 97ba667a1e..0bfc2d994d 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,10 +705,67 @@ void retro_run(void)
+@@ -541,43 +940,164 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -6523,6 +6775,7 @@ index 97ba667a1e..0bfc2d994d 100644
 +    // frame, waits for it (bounded, so the page never hangs), and hands the
 +    // worker's newest picture to RetroArch.
 +    WGPU::EnableGpuTicks(true);
++    DynamicClock::BeforeKick(emscripten_get_now());
 +    Core::DoFrameStep(system);
 +    auto& cpu = system.GetCPU();
 +    const double t0 = emscripten_get_now();
@@ -6547,6 +6800,7 @@ index 97ba667a1e..0bfc2d994d 100644
 +    if (!s_frame_in_flight)
 +    {
 +      s_frame_kick_ms = emscripten_get_now();
++      DynamicClock::BeforeKick(s_frame_kick_ms);
 +      Core::DoFrameStep(system);
 +    }
 +    s_frame_in_flight = false;
@@ -6573,6 +6827,7 @@ index 97ba667a1e..0bfc2d994d 100644
 +        cpu.IsCPUThreadIdle())
 +    {
 +      s_frame_kick_ms = now_ms;
++      DynamicClock::BeforeKick(now_ms);
 +      Core::DoFrameStep(system);
 +      s_frame_in_flight = true;
 +    }
@@ -6580,7 +6835,15 @@ index 97ba667a1e..0bfc2d994d 100644
    }
    else
    {
-@@ -552,32 +773,85 @@ void retro_run(void)
++#ifdef __EMSCRIPTEN__
++    const bool timed = DynamicClock::BeforeSingleFrame();
++    const double frame_t0 = emscripten_get_now();
+     system.GetCPU().RunSingleFrame();
++    if (timed)
++      DynamicClock::Sample(emscripten_get_now() - frame_t0);
++#else
++    system.GetCPU().RunSingleFrame();
++#endif
    }
  
    RETRO_PERFORMANCE_STOP(dolphin_main_func);
@@ -6680,7 +6943,7 @@ index 97ba667a1e..0bfc2d994d 100644
    return size;
  }
  
-@@ -586,27 +860,12 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +1106,12 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -6713,7 +6976,7 @@ index 97ba667a1e..0bfc2d994d 100644
    return true;
  }
  
-@@ -615,27 +874,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +1120,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
