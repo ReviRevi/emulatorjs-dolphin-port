@@ -29,6 +29,54 @@ index 73ff846452..77085ee90c 100644
           } catch (e) {}
        } else if (!state && RPE.sentinelPromise) {
           try {
+diff --git a/emscripten/library_rwebaudio.js b/emscripten/library_rwebaudio.js
+index d97bfead0b..81ea50e606 100644
+--- a/emscripten/library_rwebaudio.js
++++ b/emscripten/library_rwebaudio.js
+@@ -59,18 +59,31 @@ var LibraryRWebAudio = {
+       if (RWA.nonblock && _RWebAudioWriteAvailFrames() < num_frames) return 0;
+       if (!_RWebAudioResumeCtx()) return 0;
+ 
+-      var buffer = RWA.context.createBuffer(2, num_frames, RWA.context.sampleRate);
+-      buffer.getChannelData(0).set(HEAPF32.subarray(left  >> 2, (left  >> 2) + num_frames));
+-      buffer.getChannelData(1).set(HEAPF32.subarray(right >> 2, (right >> 2) + num_frames));
+-      var bufferSource = RWA.context.createBufferSource();
+-      bufferSource.buffer = buffer;
+-      bufferSource.connect(RWA.context.destination);
+-
+-      var currentTime = RWebAudioGetCurrentTime();
+-      /* when empty, start rounded up to nearest 1 ms, add MIN_START_OFFSET_SEC */
+-      var startTime = RWA.endTime > currentTime ? RWA.endTime : Math.ceil(currentTime * 1000) / 1000 + RWA.MIN_START_OFFSET_SEC;
+-      RWA.endTime = startTime + buffer.duration;
+-      bufferSource.start(startTime + RWA.extraLatencySec);
++      /* An exception here would end the main loop (the game freezes with
++       * its sound cut): drop audio that can't be queued instead, and say so
++       * once. */
++      try {
++         var buffer = RWA.context.createBuffer(2, num_frames, RWA.context.sampleRate);
++         /* >>>: past 2 GB of memory the pointers arrive negative (signed
++          * 32-bit), and >> would read from the wrong place (and throw). */
++         buffer.getChannelData(0).set(HEAPF32.subarray(left  >>> 2, (left  >>> 2) + num_frames));
++         buffer.getChannelData(1).set(HEAPF32.subarray(right >>> 2, (right >>> 2) + num_frames));
++         var bufferSource = RWA.context.createBufferSource();
++         bufferSource.buffer = buffer;
++         bufferSource.connect(RWA.context.destination);
++
++         var currentTime = RWebAudioGetCurrentTime();
++         /* when empty, start rounded up to nearest 1 ms, add MIN_START_OFFSET_SEC */
++         var startTime = RWA.endTime > currentTime ? RWA.endTime : Math.ceil(currentTime * 1000) / 1000 + RWA.MIN_START_OFFSET_SEC;
++         RWA.endTime = startTime + buffer.duration;
++         bufferSource.start(startTime + RWA.extraLatencySec);
++      } catch (e) {
++         if (!RWA.dropWarned) {
++            RWA.dropWarned = true;
++            console.warn("[rwebaudio] dropped " + num_frames + " frames (left " + left + ", right " + right +
++                         ", heap " + HEAPF32.length * 4 + "): " + e);
++         }
++      }
+ 
+       return num_frames;
+    },
 diff --git a/emulatorjs/build-emulatorjs.sh b/emulatorjs/build-emulatorjs.sh
 index 3c05ecf138..f0cacecc21 100755
 --- a/emulatorjs/build-emulatorjs.sh

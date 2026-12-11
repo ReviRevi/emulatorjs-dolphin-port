@@ -1507,3 +1507,20 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   time is flat (top function 1.8%, PSMTXConcat 1.4%, memcpy not in the top
   30): HLE of library functions would buy ~2-3%. CachedInterpreter::Run
   (block dispatch) ~12% of the CPU thread: the biggest target.
+- Twilight Princess's short Link (collection screen, WebGPU only; right on
+  WebGL): the game draws Link with a 608x448 viewport whose top is 100 lines
+  above the EFB (GPU trace), cropped by the scissor. WebGPU needs viewports
+  inside the render target; the runtime clamped it, squeezing 448 lines into
+  348. Now (bSupportsOversizedViewports = false for WebGPU) VideoCommon clamps
+  the viewport itself in BPFunctions::SetScissorAndViewport and folds the
+  difference into the projection rows (x' = x*sx + w*ox, y' = y*sy + w*oy;
+  clip y up, window y down) and the pixel-center correction, so geometry is
+  cropped as by the full viewport. Normal rendering pixel-identical (GPU
+  recording on WebGPU, before/after).
+- Audio froze games past 2 GB of memory: RetroArch's RWebAudioQueueBuffer
+  shifted the sample pointers with >> (signed), so pointers above 2 GB
+  (negative as int32) read the wrong place and threw, ending the main loop.
+  Now >>>, and a failure drops that audio instead of throwing. (The arcade's
+  GBA screen reader and state saving had the same pointer bug: fixed there.)
+- Post-processing option dolphin_post_shader (disabled / FXAA, live): plumbed;
+  on the WebGPU present path it doesn't show yet (investigating).
