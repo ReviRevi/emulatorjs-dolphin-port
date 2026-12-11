@@ -1441,3 +1441,21 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   same exchange (own code, strict JOYCNT checks): PASS, and the state-load
   test PASS. "Program running" (state load) now checks the 0C0h branch, since
   Four Swords' 0E0h entry is a load, not a branch.
+- Four Swords' movies ran the emulated CPU flat out (trace 20261210T151212):
+  its video decoder stores its pixels with quantized psq_st into the locked
+  L1 cache (physical 0xE0000000, 16 KB), which the WebAssembly JIT's memory
+  fast path didn't know (RAM only), so each of those stores ran the whole
+  Interpreter (psq_st -> Helper_Quantize -> MMU::WriteToHardware). The JIT
+  now serves the locked cache from its host buffer after BAT translation,
+  as MMU::Read/WriteToHardware do (before RAM and the cache-inhibited store
+  rule). test-content/lcbench (decoder-shaped psq_st/psq_l/plain accesses to
+  the locked cache): checksum 541f cde7 with and without the JIT; 3304 ->
+  7142 it/s. Other checksums unchanged (fpbench, psqtest, transbench,
+  judgebench, retbench).
+- GBA loader splash (GBAJoyBootSplash): while the GameCube sends the program,
+  a BIOS-free GBA shows a cube and a handheld joined by a cable (original
+  art, mode 4, drawn by the core while the CPU idles): pulses run down the
+  cable, the handheld's screen fills with the real progress, then "LINKED!",
+  sparkles and a two-note chime; the program starts 40 frames later (the
+  GameCube sees status 0, nothing posted, meanwhile). Display and sound go
+  back to power-on values before the program starts. joyboot test: PASS.

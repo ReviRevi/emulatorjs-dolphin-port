@@ -593,7 +593,7 @@ index e2a3be8dec..80e44d2752 100644
  #elif defined(__APPLE__)
        CLOCK_UPTIME_RAW;
 diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
-index 5761687b95..6c79926a9a 100644
+index 5761687b95..2312d11d04 100644
 --- a/Source/Core/Core/CMakeLists.txt
 +++ b/Source/Core/Core/CMakeLists.txt
 @@ -519,6 +519,8 @@ add_library(core
@@ -613,12 +613,14 @@ index 5761687b95..6c79926a9a 100644
  
  PRIVATE
    FatFs
-@@ -760,6 +763,8 @@ if(USE_MGBA)
+@@ -760,6 +763,10 @@ if(USE_MGBA)
    target_sources(core PRIVATE
      HW/GBACore.cpp
      HW/GBACore.h
 +    HW/GBAJoyBootHLE.cpp
 +    HW/GBAJoyBootHLE.h
++    HW/GBAJoyBootSplash.cpp
++    HW/GBAJoyBootSplash.h
      HW/SI/SI_DeviceGBAEmu.cpp
      HW/SI/SI_DeviceGBAEmu.h
    )
@@ -885,7 +887,7 @@ index fbd4a1604c..212797aca9 100644
      std::thread m_read_thread;
      Common::Flag m_read_enabled;
 diff --git a/Source/Core/Core/HW/GBACore.cpp b/Source/Core/Core/HW/GBACore.cpp
-index 98d2f4557f..54d146a86a 100644
+index 98d2f4557f..50daee068b 100644
 --- a/Source/Core/Core/HW/GBACore.cpp
 +++ b/Source/Core/Core/HW/GBACore.cpp
 @@ -5,11 +5,18 @@
@@ -943,7 +945,7 @@ index 98d2f4557f..54d146a86a 100644
    m_started = true;
    start_guard.Dismiss();
    // Notify the host and handle a dimension change if that happened after reset()
-@@ -304,6 +321,139 @@ void Core::Reset()
+@@ -304,6 +321,156 @@ void Core::Reset()
      return;
  
    m_core->reset(m_core);
@@ -1001,7 +1003,22 @@ index 98d2f4557f..54d146a86a 100644
 +  JumpARM(cpu, JOYBOOT_IDLE);
 +  m_joyboot.Start(0x9E3779B9u * (m_device_number + 1) + m_joyboot_attempt++);
 +  m_joyboot_active = true;
++  m_joyboot_pending = false;
 +  m_link_enabled = true;
++  m_splash.Begin(gba);
++}
++
++// Each GBA frame while the loader has the GBA: the splash follows the transfer.
++void Core::JoyBootSplashFrame()
++{
++  using Phase = JoyBootHLE::Phase;
++  const Phase phase = m_joyboot.GetPhase();
++  int progress = -1;
++  if (phase == Phase::Data && m_joyboot.Length())
++    progress = int(u64(m_joyboot.Offset()) * 1000 / m_joyboot.Length());
++  else if (phase == Phase::ProofRead || phase == Phase::Done)
++    progress = 1000;
++  m_splash.Frame(static_cast<::GBA*>(m_core->board), std::min(progress, 1000), phase == Phase::Done);
 +}
 +
 +bool Core::JoyBootWaiting() const
@@ -1032,6 +1049,8 @@ index 98d2f4557f..54d146a86a 100644
 +  auto* gba = static_cast<::GBA*>(m_core->board);
 +  ARMCore* cpu = gba->cpu;
 +  const std::vector<u8>& program = m_joyboot.Program();
++  m_splash.End(gba);
++  m_joyboot_pending = false;
 +  auto* ewram = reinterpret_cast<u8*>(gba->memory.wram);
 +  std::copy_n(program.data(), std::min<size_t>(program.size(), GBA_SIZE_EWRAM), ewram);
 +  ewram[0xC4] = 1;
@@ -1083,11 +1102,29 @@ index 98d2f4557f..54d146a86a 100644
  }
  
  bool Core::IsStarted() const
-@@ -566,7 +716,22 @@ void Core::HandleEvent(SyncEvent event)
+@@ -455,6 +622,8 @@ void Core::AddCallbacks()
+   };
+   callbacks.videoFrameEnded = [](void* context) {
+     auto core = static_cast<Core*>(context);
++    if (core->m_joyboot_active)
++      core->JoyBootSplashFrame();
+     if (auto host = core->m_host.lock())
+       host->FrameEnded(core->m_video_buffer);
+   };
+@@ -566,7 +735,31 @@ void Core::HandleEvent(SyncEvent event)
    if (event.event_type != SyncEventType::RunCommand)
      return;
  
 -  if (m_link_enabled && !m_force_disconnect)
++  // Received and checked: the program starts once the splash has said
++  // "LINKED!" for a moment (a real GBA's logo takes its time too); until then
++  // the GameCube is told nothing's ready (status 0). A reset meanwhile means
++  // the GameCube started over.
++  constexpr int LINKED_HOLD = 40;  // frames
++  if (m_joyboot_pending && m_joyboot.GetPhase() != JoyBootHLE::Phase::Done)
++    m_joyboot_pending = false;
++  if (m_joyboot_pending && m_splash.LinkedFrames() >= LINKED_HOLD)
++    JoyBootStart();
 +#ifdef __EMSCRIPTEN__
 +  // globalThis.DOLPHIN_GBA_LOG = 1: print each GBA's JoyBus traffic to the
 +  // console (command, its bytes, the reply; repeats folded), the first 3000
@@ -1101,13 +1138,13 @@ index 98d2f4557f..54d146a86a 100644
 +  {
 +    m_response_size = u8(m_joyboot.Command(u8(m_joybus_command), m_joybus_buffer.data()));
 +    if (m_joyboot.GetPhase() == JoyBootHLE::Phase::Done)
-+      JoyBootStart();
++      m_joyboot_pending = true;
 +  }
 +  else if (m_link_enabled && !m_force_disconnect)
    {
      m_response_size =
          u8(GBASIOJOYSendCommand(&m_sio_driver, m_joybus_command, m_joybus_buffer.data()));
-@@ -575,6 +740,68 @@ void Core::HandleEvent(SyncEvent event)
+@@ -575,6 +768,68 @@ void Core::HandleEvent(SyncEvent event)
    {
      m_response_size = 0;
    }
@@ -1176,7 +1213,7 @@ index 98d2f4557f..54d146a86a 100644
  
    m_command_pending.store(false, std::memory_order_release);
    m_command_pending.notify_one();
-@@ -722,6 +949,16 @@ void Core::DoState(PointerWrap& p)
+@@ -722,6 +977,16 @@ void Core::DoState(PointerWrap& p)
    if (p.IsReadMode() && m_core->stateSize(m_core) == core_state.size())
    {
      m_core->loadState(m_core, core_state.data());
@@ -1193,7 +1230,7 @@ index 98d2f4557f..54d146a86a 100644
      if (auto host = m_host.lock())
        host->FrameEnded(m_video_buffer);
    }
-@@ -776,4 +1013,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
+@@ -776,4 +1041,18 @@ std::string Core::GetSavePath(std::string_view rom_path, int device_number)
    return save_path;
  }
  }  // namespace HW::GBA
@@ -1213,18 +1250,19 @@ index 98d2f4557f..54d146a86a 100644
 +#endif
  #endif  // HAS_LIBMGBA
 diff --git a/Source/Core/Core/HW/GBACore.h b/Source/Core/Core/HW/GBACore.h
-index 6b1934f71c..8dbaa93ae0 100644
+index 6b1934f71c..5f9fe37f6d 100644
 --- a/Source/Core/Core/HW/GBACore.h
 +++ b/Source/Core/Core/HW/GBACore.h
-@@ -22,6 +22,7 @@
+@@ -22,6 +22,8 @@
  #include <mgba/gba/interface.h>
  
  #include "Common/CommonTypes.h"
 +#include "Core/HW/GBAJoyBootHLE.h"
++#include "Core/HW/GBAJoyBootSplash.h"
  #include "Common/WorkQueueThread.h"
  
  class GBAHostInterface;
-@@ -35,6 +36,9 @@ class System;
+@@ -35,6 +37,9 @@ class System;
  
  namespace HW::GBA
  {
@@ -1234,7 +1272,7 @@ index 6b1934f71c..8dbaa93ae0 100644
  
  class Core;
  
-@@ -123,6 +127,11 @@ private:
+@@ -123,6 +128,12 @@ private:
    void HandleEvent(SyncEvent event);
  
    bool LoadBIOS(const char* bios_path);
@@ -1243,10 +1281,11 @@ index 6b1934f71c..8dbaa93ae0 100644
 +  void JoyBootStart();
 +  bool JoyBootWaiting() const;
 +  bool JoyBootProgramRunning() const;
++  void JoyBootSplashFrame();
    bool LoadSave(const char* save_path);
  
    void SetSIODriver();
-@@ -153,6 +162,16 @@ private:
+@@ -153,6 +164,18 @@ private:
    u16 m_keys = 0;
    bool m_link_enabled = false;
    bool m_force_disconnect = false;
@@ -1254,6 +1293,8 @@ index 6b1934f71c..8dbaa93ae0 100644
 +  bool m_joyboot_active = false;  // JoyBootHLE answers the JoyBus
 +  u32 m_joyboot_attempt = 0;
 +  JoyBootHLE m_joyboot;
++  JoyBootSplash m_splash;
++  bool m_joyboot_pending = false;  // received; starts once the splash says "LINKED!"
 +  // DOLPHIN_GBA_LOG (web): lines printed, the last one, repeats of it.
 +  int m_log_lines = 0;
 +  std::string m_log_last;
@@ -1553,6 +1594,425 @@ index 0000000000..c7b4adce72
 +  u32 m_code = 0;  // header 0ACh
 +  std::vector<u8> m_program;
 +  std::string m_note;
++};
++}  // namespace HW::GBA
+diff --git a/Source/Core/Core/HW/GBAJoyBootSplash.cpp b/Source/Core/Core/HW/GBAJoyBootSplash.cpp
+new file mode 100644
+index 0000000000..529b76110d
+--- /dev/null
++++ b/Source/Core/Core/HW/GBAJoyBootSplash.cpp
+@@ -0,0 +1,362 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/HW/GBAJoyBootSplash.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++
++#include <mgba/internal/arm/arm.h>
++#include <mgba/internal/gba/gba.h>
++#include <mgba/internal/gba/io.h>
++
++namespace HW::GBA
++{
++namespace
++{
++constexpr int W = 240;
++constexpr int H = 160;
++
++// Palette indices (mode 4: one byte per pixel).
++constexpr u8 BG = 1;           // 1..16: background, top to bottom
++constexpr u8 CUBE_TOP = 20, CUBE_LEFT = 21, CUBE_RIGHT = 22, CUBE_EDGE = 23;
++constexpr u8 BODY = 28, BODY_SHADE = 29, BODY_EDGE = 30, BEZEL = 31, DPAD = 32, BUTTON = 33;
++constexpr u8 SCREEN_OFF = 34, SCREEN_ON = 35, PLUG = 36, TEXT = 37, TEXT_DIM = 38;
++constexpr u8 SPARK = 40;       // 40..43
++constexpr u8 CABLE = 64;       // 64..127: the cable, cube end first
++constexpr int SEGMENTS = 64;
++
++constexpr u16 Rgb(int r, int g, int b)
++{
++  return u16((b >> 3) << 10 | (g >> 3) << 5 | (r >> 3));
++}
++u16 Mix(int r0, int g0, int b0, int r1, int g1, int b1, float t)
++{
++  t = std::clamp(t, 0.0f, 1.0f);
++  return Rgb(int(r0 + (r1 - r0) * t), int(g0 + (g1 - g0) * t), int(b0 + (b1 - b0) * t));
++}
++
++// Screen of the handheld (inside the bezel).
++constexpr int SX0 = 172, SY0 = 59, SX1 = 200, SY1 = 81;
++
++// A 5x7 font for the few things it says: rows top to bottom, bit 4 = left.
++struct Glyph
++{
++  char c;
++  u8 rows[7];
++};
++constexpr Glyph FONT[] = {
++    {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}}, {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
++    {'D', {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E}}, {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
++    {'F', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}}, {'G', {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}},
++    {'I', {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}}, {'K', {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},
++    {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}}, {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
++    {'O', {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}}, {'R', {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}},
++    {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}}, {'V', {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}},
++    {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A}}, {'0', {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}},
++    {'1', {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}}, {'2', {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}},
++    {'3', {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}}, {'4', {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}},
++    {'5', {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}}, {'6', {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}},
++    {'7', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}}, {'8', {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}},
++    {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}}, {'%', {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03}},
++    {'!', {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04}}, {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04}},
++};
++
++bool Inside(const int (*poly)[2], int n, float x, float y)
++{
++  bool in = false;
++  for (int i = 0, j = n - 1; i < n; j = i++)
++  {
++    const float xi = float(poly[i][0]), yi = float(poly[i][1]);
++    const float xj = float(poly[j][0]), yj = float(poly[j][1]);
++    if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi)
++      in = !in;
++  }
++  return in;
++}
++
++void Store16(::GBA* gba, u32 address, u16 value)
++{
++  // Through the bus, so the renderer (or its proxy) hears of the change.
++  gba->cpu->memory.store16(gba->cpu, address, s16(value), nullptr);
++}
++void SetColor(::GBA* gba, u8 index, u16 color)
++{
++  Store16(gba, 0x05000000 + index * 2, color);
++}
++void Note(::GBA* gba, int hz)
++{
++  // Square channel 1: 50% duty, volume 12 fading quickly.
++  GBAIOWrite(gba, GBA_REG_SOUND1CNT_LO, 0x0008);
++  GBAIOWrite(gba, GBA_REG_SOUND1CNT_HI, 0xC280);
++  GBAIOWrite(gba, GBA_REG_SOUND1CNT_X, u16(0x8000 | (2048 - 131072 / hz)));
++}
++}  // namespace
++
++void JoyBootSplash::Begin(::GBA* gba)
++{
++  m_frame = 0;
++  m_linked_frames = 0;
++  m_last_lit = m_last_state = m_last_percent = -1;
++
++  // Background: a dark purple fading down to near black.
++  for (int y = 0; y < H; y++)
++    std::fill_n(&m_fb[y * W], W, u8(BG + y * 16 / H));
++
++  // The cube, seen from above a corner.
++  const int top[4][2] = {{60, 41}, {80, 52}, {60, 63}, {40, 52}};
++  const int left[4][2] = {{40, 52}, {60, 63}, {60, 87}, {40, 76}};
++  const int right[4][2] = {{60, 63}, {80, 52}, {80, 76}, {60, 87}};
++  for (int y = 38; y < 90; y++)
++  {
++    for (int x = 37; x < 84; x++)
++    {
++      const float px = x + 0.5f, py = y + 0.5f;
++      u8& p = m_fb[y * W + x];
++      if (Inside(top, 4, px, py))
++        p = CUBE_TOP;
++      else if (Inside(left, 4, px, py))
++        p = CUBE_LEFT;
++      else if (Inside(right, 4, px, py))
++        p = CUBE_RIGHT;
++    }
++  }
++  auto line = [&](int x0, int y0, int x1, int y1, u8 c) {
++    const int n = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
++    for (int i = 0; i <= n; i++)
++      m_fb[(y0 + (y1 - y0) * i / n) * W + x0 + (x1 - x0) * i / n] = c;
++  };
++  line(60, 41, 80, 52, CUBE_EDGE);
++  line(80, 52, 80, 76, CUBE_EDGE);
++  line(80, 76, 60, 87, CUBE_EDGE);
++  line(60, 87, 40, 76, CUBE_EDGE);
++  line(40, 76, 40, 52, CUBE_EDGE);
++  line(40, 52, 60, 41, CUBE_EDGE);
++  line(60, 63, 60, 87, CUBE_EDGE);
++  line(40, 52, 60, 63, CUBE_EDGE);
++  line(60, 63, 80, 52, CUBE_EDGE);
++
++  // The handheld: a rounded body, the screen in its bezel, a pad, two buttons.
++  auto round_rect = [&](int x0, int y0, int x1, int y1, int r, u8 c) {
++    for (int y = y0; y <= y1; y++)
++    {
++      for (int x = x0; x <= x1; x++)
++      {
++        const int dx = x < x0 + r ? x0 + r - x : x > x1 - r ? x - (x1 - r) : 0;
++        const int dy = y < y0 + r ? y0 + r - y : y > y1 - r ? y - (y1 - r) : 0;
++        if (dx * dx + dy * dy <= r * r)
++          m_fb[y * W + x] = c;
++      }
++    }
++  };
++  round_rect(149, 49, 223, 97, 9, BODY_EDGE);
++  round_rect(150, 50, 222, 96, 8, BODY);
++  round_rect(151, 88, 221, 95, 6, BODY_SHADE);
++  round_rect(150, 50, 222, 88, 8, BODY);
++  round_rect(167, 55, 205, 85, 3, BEZEL);
++  for (int i = -5; i <= 5; i++)
++  {
++    for (int j = -1; j <= 1; j++)
++    {
++      m_fb[(72 + j) * W + 158 + i] = DPAD;
++      m_fb[(72 + i) * W + 158 + j] = DPAD;
++    }
++  }
++  for (const auto& b : {std::array{213, 68}, std::array{217, 76}})
++    for (int y = -3; y <= 3; y++)
++      for (int x = -3; x <= 3; x++)
++        if (x * x + y * y <= 10)
++          m_fb[(b[1] + y) * W + b[0] + x] = BUTTON;
++
++  // The cable: from the cube's side, sagging, into the handheld's side.
++  // Each 64th of it has its own color, so pulses run along it by palette.
++  const float p[4][2] = {{84, 70}, {104, 124}, {128, 124}, {145, 74}};
++  for (int i = 0; i <= 600; i++)
++  {
++    const float t = i / 600.0f, u = 1 - t;
++    const float x = u * u * u * p[0][0] + 3 * u * u * t * p[1][0] + 3 * u * t * t * p[2][0] + t * t * t * p[3][0];
++    const float y = u * u * u * p[0][1] + 3 * u * u * t * p[1][1] + 3 * u * t * t * p[2][1] + t * t * t * p[3][1];
++    const u8 c = u8(CABLE + std::min(SEGMENTS - 1, int(t * SEGMENTS)));
++    for (int dy = -1; dy <= 1; dy++)
++      for (int dx = -1; dx <= 1; dx++)
++        if (dx * dx + dy * dy <= 1)
++          m_fb[(int(y) + dy) * W + int(x) + dx] = c;
++  }
++  for (int y = 67; y <= 73; y++)
++  {
++    for (int x = 80; x <= 85; x++)
++      m_fb[y * W + x] = PLUG;
++    for (int x = 144; x <= 149; x++)
++      m_fb[(y + 4) * W + x] = PLUG;
++  }
++
++  Screen(0, false);
++
++  // Colors that don't animate.
++  for (int i = 0; i < 16; i++)
++    SetColor(gba, u8(BG + i), Mix(34, 18, 66, 8, 6, 20, i / 15.0f));
++  SetColor(gba, 0, Rgb(8, 6, 20));
++  SetColor(gba, CUBE_TOP, Rgb(190, 170, 255));
++  SetColor(gba, CUBE_LEFT, Rgb(118, 88, 222));
++  SetColor(gba, CUBE_RIGHT, Rgb(78, 56, 172));
++  SetColor(gba, CUBE_EDGE, Rgb(40, 28, 100));
++  SetColor(gba, BODY, Rgb(222, 218, 236));
++  SetColor(gba, BODY_SHADE, Rgb(176, 170, 202));
++  SetColor(gba, BODY_EDGE, Rgb(60, 54, 96));
++  SetColor(gba, BEZEL, Rgb(44, 42, 62));
++  SetColor(gba, DPAD, Rgb(60, 54, 96));
++  SetColor(gba, BUTTON, Rgb(140, 112, 232));
++  SetColor(gba, SCREEN_OFF, Rgb(24, 46, 40));
++  SetColor(gba, SCREEN_ON, Rgb(150, 240, 180));
++  SetColor(gba, PLUG, Rgb(90, 86, 120));
++  SetColor(gba, TEXT, Rgb(236, 232, 250));
++  SetColor(gba, TEXT_DIM, Rgb(120, 110, 160));
++  for (int i = 0; i < 4; i++)
++    SetColor(gba, u8(SPARK + i), Mix(34, 18, 66, 8, 6, 20, 0.3f));
++
++  Flush(gba, 0, H);
++  GBAIOWrite(gba, GBA_REG_DISPCNT, 0x0404);  // mode 4, BG2 on
++  // Sound on for the chime (channel 1 to both sides, full PSG volume).
++  GBAIOWrite(gba, GBA_REG_SOUNDCNT_X, 0x0080);
++  GBAIOWrite(gba, GBA_REG_SOUNDCNT_LO, 0x1177);
++  GBAIOWrite(gba, GBA_REG_SOUNDCNT_HI, 0x0002);
++}
++
++void JoyBootSplash::Screen(int lit_rows, bool glow)
++{
++  // Lit from the bottom up as the program arrives.
++  const int rows = SY1 - SY0 + 1;
++  for (int y = SY0; y <= SY1; y++)
++  {
++    const bool on = glow || (SY1 - y) < lit_rows * rows / 1000;
++    std::fill(&m_fb[y * W + SX0], &m_fb[y * W + SX1 + 1], on ? SCREEN_ON : SCREEN_OFF);
++  }
++}
++
++void JoyBootSplash::Text(int y, const char* text, u8 color)
++{
++  const int len = int(std::strlen(text));
++  for (int r = y - 1; r < y + 8; r++)
++    std::fill_n(&m_fb[r * W], W, u8(BG + r * 16 / H));
++  int x = (W - len * 6) / 2;
++  for (const char* s = text; *s; s++, x += 6)
++  {
++    for (const Glyph& g : FONT)
++    {
++      if (g.c != *s)
++        continue;
++      for (int r = 0; r < 7; r++)
++        for (int b = 0; b < 5; b++)
++          if (g.rows[r] & (0x10 >> b))
++            m_fb[(y + r) * W + x + b] = color;
++    }
++  }
++}
++
++void JoyBootSplash::Flush(::GBA* gba, int y0, int y1)
++{
++  for (int i = y0 * W; i < y1 * W; i += 2)
++    Store16(gba, 0x06000000 + i, u16(m_fb[i] | m_fb[i + 1] << 8));
++}
++
++void JoyBootSplash::Frame(::GBA* gba, int progress, bool linked)
++{
++  m_frame++;
++  const int state = linked ? 2 : progress >= 0 ? 1 : 0;
++  if (linked)
++    m_linked_frames++;
++  else
++    m_linked_frames = 0;
++
++  // The cable.
++  for (int k = 0; k < SEGMENTS; k++)
++  {
++    float glow;
++    if (state == 2)
++    {
++      // A flash down the whole cable, then a steady glow.
++      const float flash = 1.0f - std::abs(k - m_linked_frames * 4.0f) / 10.0f;
++      glow = std::max(0.55f, flash);
++    }
++    else if (state == 1)
++    {
++      // Pulses every 16 segments, running toward the handheld.
++      const int d = ((k - m_frame) % 16 + 16) % 16;
++      glow = d < 4 ? 1.0f - d / 4.0f : 0.0f;
++    }
++    else
++    {
++      // Waiting: a faint pulse now and then.
++      const float d = std::abs(k - float(m_frame % 120) * 0.8f);
++      glow = std::max(0.0f, 0.45f - d / 12.0f);
++    }
++    const u16 c = state == 2 ? Mix(58, 58, 92, 170, 240, 255, glow) : Mix(58, 58, 92, 255, 230, 128, glow);
++    SetColor(gba, u8(CABLE + k), c);
++  }
++
++  // Sparkles around the handheld once linked.
++  for (int i = 0; i < 4; i++)
++  {
++    const float tw = state == 2 ? 0.5f + 0.5f * std::sin((m_linked_frames + i * 7) * 0.4f) : 0.0f;
++    SetColor(gba, u8(SPARK + i), Mix(34, 18, 66, 255, 250, 200, tw));
++  }
++
++  // The handheld's screen and the words under it, when they change.
++  const int lit = state == 2 ? 1000 : std::max(0, progress);
++  const int percent = state == 1 ? progress / 10 : -1;
++  const int dots = state == 0 ? (m_frame / 30) % 4 : 0;
++  if (lit != m_last_lit || state != m_last_state || percent != m_last_percent ||
++      (state == 0 && m_frame % 30 == 0))
++  {
++    if (state != m_last_state && state == 2)
++    {
++      static const int spots[4][2] = {{160, 46}, {214, 44}, {226, 62}, {146, 100}};
++      for (int i = 0; i < 4; i++)
++      {
++        const int sx = spots[i][0], sy = spots[i][1];
++        for (int d = -2; d <= 2; d++)
++        {
++          m_fb[sy * W + sx + d] = u8(SPARK + i);
++          m_fb[(sy + d) * W + sx] = u8(SPARK + i);
++        }
++      }
++    }
++    Screen(lit, state == 2);
++    char buf[32];
++    if (state == 2)
++      std::snprintf(buf, sizeof(buf), "LINKED!");
++    else if (state == 1)
++      std::snprintf(buf, sizeof(buf), "RECEIVING %d%%", percent);
++    else
++      std::snprintf(buf, sizeof(buf), "WAITING FOR LINK%.*s", dots, "...");
++    Text(126, buf, state == 0 ? TEXT_DIM : TEXT);
++    Flush(gba, 40, 136);
++    m_last_lit = lit;
++    m_last_state = state;
++    m_last_percent = percent;
++  }
++
++  // The chime: two notes, a fifth apart.
++  if (state == 2 && m_linked_frames == 1)
++    Note(gba, 1319);
++  if (state == 2 && m_linked_frames == 8)
++    Note(gba, 1976);
++}
++
++void JoyBootSplash::End(::GBA* gba)
++{
++  // As at power-on: forced blank, sound off, the splash's pixels and colors
++  // gone (the program sets up its own).
++  GBAIOWrite(gba, GBA_REG_DISPCNT, 0x0080);
++  GBAIOWrite(gba, GBA_REG_SOUNDCNT_LO, 0);
++  GBAIOWrite(gba, GBA_REG_SOUNDCNT_HI, 0);
++  GBAIOWrite(gba, GBA_REG_SOUNDCNT_X, 0);
++  m_fb.fill(0);
++  Flush(gba, 0, H);
++  for (int i = 0; i < 128; i++)
++    SetColor(gba, u8(i), 0);
++  m_linked_frames = 0;
++}
++}  // namespace HW::GBA
+diff --git a/Source/Core/Core/HW/GBAJoyBootSplash.h b/Source/Core/Core/HW/GBAJoyBootSplash.h
+new file mode 100644
+index 0000000000..6f451ca15f
+--- /dev/null
++++ b/Source/Core/Core/HW/GBAJoyBootSplash.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++
++#include "Common/CommonTypes.h"
++
++struct GBA;
++
++namespace HW::GBA
++{
++// What a GBA with no BIOS shows while the GameCube sends it a program
++// (JoyBootHLE): a cube and a handheld joined by a link cable. Data pulses run
++// down the cable as the program arrives and the handheld's screen fills with
++// the real progress; then "LINKED!" and a two-note chime, and the program
++// starts. Original art, drawn by the core (mode 4, palette animation) while
++// the GBA's CPU idles, so it costs the GBA nothing.
++class JoyBootSplash
++{
++public:
++  // Draw the scene. Also after a reset or a save state load while waiting.
++  void Begin(::GBA* gba);
++  // Once per GBA frame. progress: 0..1000 of the program received, or -1
++  // while waiting for the GameCube; linked: received and checked.
++  void Frame(::GBA* gba, int progress, bool linked);
++  // Frames "LINKED!" has shown (0 before).
++  int LinkedFrames() const { return m_linked_frames; }
++  // Display and sound as a GBA has them at power-on, for the program.
++  void End(::GBA* gba);
++
++private:
++  void Flush(::GBA* gba, int y0, int y1);
++  void Text(int y, const char* text, u8 color);
++  void Screen(int lit_rows, bool glow);
++
++  std::array<u8, 240 * 160> m_fb{};
++  int m_frame = 0;
++  int m_linked_frames = 0;
++  int m_last_lit = -1;
++  int m_last_state = -1;
++  int m_last_percent = -1;
 +};
 +}  // namespace HW::GBA
 diff --git a/Source/Core/Core/IOS/Network/Socket.h b/Source/Core/Core/IOS/Network/Socket.h
@@ -1921,10 +2381,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..aa85113f1d
+index 0000000000..ef1ac0985b
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3964 @@
+@@ -0,0 +1,3997 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2165,6 +2625,8 @@ index 0000000000..aa85113f1d
 +                    // data cache emulation is off: see Translate
 +  bool dr;          // the block runs with MSR.DR set (blocks are per MSR.DR/IR,
 +                    // and instructions that change the MSR end the block)
++  u32 l1;           // Memory::GetL1Cache(): the locked cache (0 if none)
++  u32 l1_size;
 +};
 +
 +class Emitter
@@ -2833,6 +3295,35 @@ index 0000000000..aa85113f1d
 +    c.I32ConstU(m.ppc);
 +    c.I32Load8U(m.dcache);
 +    c.BrIf(depth);
++    // The locked L1 cache (physical 0xE0000000, 16 KB): games use it as a
++    // fast scratchpad, e.g. video decoders writing their pixels there with
++    // psq_st. MMU::Read/WriteToHardware serve it from a host buffer before
++    // the RAM case (and before the cache-inhibited store rule), so do the
++    // same here instead of falling to the Interpreter for every access.
++    if (m.l1 && m.l1_size >= size)
++    {
++      c.LocalGet(L_PHYS);
++      c.I32ConstU(0xE0000000);
++      c.I32Sub();
++      c.LocalTee(L_HOST);
++      c.I32ConstU(m.l1_size - size);
++      c.I32LeU();
++      c.If();
++      c.LocalGet(L_HOST);
++      c.I32ConstU(m.l1);
++      c.I32Add();
++      c.LocalSet(L_HOST);
++      c.Else();
++      TranslatePhys(size, store, depth + 1);
++      c.End();
++      return;
++    }
++    TranslatePhys(size, store, depth);
++  }
++
++  // The rest of TranslateGeneric, from L_PHYS and L_WI: RAM (and MEM2), or slow.
++  void TranslatePhys(u32 size, bool store, u32 depth)
++  {
 +    if (store)
 +    {
 +      // Cache-inhibited stores smaller than an aligned word have odd hardware
@@ -5090,6 +5581,8 @@ index 0000000000..aa85113f1d
 +      memory.GetRamSizeReal(),
 +      FastRamMapped(),
 +      (block.feature_flags & FEATURE_FLAG_MSR_DR) != 0,
++      static_cast<u32>(reinterpret_cast<uintptr_t>(memory.GetL1Cache())),
++      memory.GetL1Cache() ? memory.GetL1CacheSize() : 0,
 +  };
 +  const bool branch_watch = m_system.GetPowerPC().GetBranchWatch().GetRecordingActive();
 +
