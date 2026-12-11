@@ -1600,3 +1600,28 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   `diagnostics()` adds codec, coder (the en/decoder: OpenH264 or libvpx are
   software), limit (host: qualityLimitationReason, cpu / bandwidth) and
   dropped (guest); the arcade's net line shows them.
+
+## Netplay connection check: join test, then warn and drop (2026-12-10)
+
+The host decides (netplay.js "Connection quality"; defaults overridable with
+`window.EJS_netplayQuality`, `{ off: true }` turns it off):
+- **Join:** when a guest's input channel opens, the host pings it 5 times
+  (median round trip) and sends a 1.5 MB burst on a second data channel
+  ("speedtest"), which the guest times (first chunk to last) and reports.
+  That's the real path: the host's upload to this guest's download, no
+  speed-test server. Needs >= 4 Mbps and <= 150 ms, else the guest is turned
+  away with the numbers (and can't reconnect: the host ignores its signals).
+- **Playing:** each second the guest reports frames decoded (the larger
+  video: the game, not a GBA screen); the host compares with frames it sent
+  over a 3 s window, so a slow host doesn't count against the guest. After a
+  10 s grace, under 75% delivered (or a round trip over 250 ms) for 10 s
+  straight: warning; 20 s more: dropped. Recovering clears it.
+- Events: "netplay" { type: "quality", role, state: passed / rejected / warn
+  / ok / kicked, name, mbps, rtt, ratio, reason, limit }; the arcade turns
+  them into messages for both sides.
+- Two headless browsers (colorbars.dol, local netplay server): pass (165 Mbps,
+  42 ms; no false warnings over 20 s of play), reject (minMbps forced high:
+  both sides told, guest leaves), warn then kick (forced: warn at 3 s, kick
+  3 s later, guest leaves, its reconnect request ignored). The ping round trip
+  includes the host page's main thread (busy with Dolphin's GPU work): ~40 ms
+  locally here, well inside the 150 ms limit.

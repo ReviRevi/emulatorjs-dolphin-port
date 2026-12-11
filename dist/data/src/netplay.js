@@ -1143,8 +1143,11 @@ export class Netplay {
             // inputs reliable but prioritized. "high" priority tells the
             // browser to favor this SCTP stream over video under congestion.
             dc = pc.createDataChannel("inputs", { ordered: true, priority: "high" });
+            dc.onopen = () => this.qualityStart(peerId);
             dc.onmessage = (e) => {
                 const d = JSON.parse(e.data);
+                // Connection-quality messages (qpong, qspeed, qstat): not inputs.
+                if (typeof d.type === "string" && d.type[0] === "q") { this.qualityHostMessage(peerId, d); return; }
                 if (d.type === "host-left") {
                     this.emu.frontend.displayMessage("Host left", 3000);
                     this.leaveRoom();
@@ -1165,10 +1168,13 @@ export class Netplay {
             };
         } else {
             pc.ondatachannel = (e) => {
+                // The host's join-time transfer test arrives on its own channel.
+                if (e.channel.label === "speedtest") { this.qualityGuestBurst(e.channel); return; }
                 dc = e.channel;
                 if (this.peerConnections[peerId]) this.peerConnections[peerId].dataChannel = dc;
                 dc.onmessage = (e) => {
                     const d = JSON.parse(e.data);
+                    if (typeof d.type === "string" && d.type[0] === "q") { this.qualityGuestMessage(peerId, d); return; }
                     if (d.type === "host-left") {
                         this.emu.frontend.displayMessage("Host left", 3000);
                         this.leaveRoom();
@@ -1530,6 +1536,7 @@ export class Netplay {
         if (this._leaving) return;
         this._leaving = true;
         this.guestSlots = null;
+        this.qualityStop();
         this.emu.callEvent("netplay", { type: "left" });
 
         this.updateNetplayUI(false);
@@ -1762,6 +1769,238 @@ export class Netplay {
             out.push(r);
         }
         return out;
+    }
+
+    /* ---------- Connection quality (the host decides) ----------
+     * Join: when a guest's input channel opens, the host pings it (median of
+     * 5 round trips) and sends a 1.5 MB burst on a second data channel, which
+     * the guest times and reports back. This is the real path: the host's
+     * upload to this guest's download. Below minMbps, or a round trip above
+     * maxRttMs, the guest is turned away with the numbers.
+     * Playing: each second the guest reports the frames it decoded, and the
+     * host compares them with the frames it encoded (a 3 s window), so a host
+     * running slowly itself doesn't count against the guest. After graceSecs,
+     * delivered below warnRatio (or a round trip above playRttMs) for
+     * warnSecs straight warns the guest; kickSecs more drops them;
+     * recovering clears it.
+     * window.EJS_netplayQuality overrides the defaults ({ off: true }: off).
+     * Both sides report progress as "netplay" events of type "quality".
+     */
+    qualityConfig() {
+        return Object.assign({
+            minMbps: 4, maxRttMs: 150,
+            warnRatio: 0.75, playRttMs: 250, graceSecs: 10, warnSecs: 10, kickSecs: 20,
+            burstBytes: 1500000,
+        }, window.EJS_netplayQuality || {});
+    }
+
+    peerName(peerId) {
+        const u = Object.values(this.players || {}).find((p) => p && p.socketId === peerId);
+        return (u && u.player_name) || "A player";
+    }
+
+    qualitySend(peerId, msg) {
+        const pd = this.peerConnections[peerId];
+        try { if (pd && pd.dataChannel && pd.dataChannel.readyState === "open") pd.dataChannel.send(JSON.stringify(msg)); } catch (e) {}
+    }
+
+    qualityEvent(e) {
+        this._dlog("[NETPLAY] quality", JSON.stringify(e));
+        this.emu.callEvent("netplay", Object.assign({ type: "quality" }, e));
+    }
+
+    /** Host: the join test for a guest whose input channel just opened. */
+    qualityStart(peerId) {
+        const cfg = this.qualityConfig();
+        const pd = this.peerConnections[peerId];
+        if (!this.owner || !pd || cfg.off) return;
+        const q = pd.q = { rtts: [], kbps: null, done: false, passedAt: 0, bad: 0, warned: false, ticks: [] };
+
+        // Round trips: 5 pings 100 ms apart, answered as qpong.
+        for (let i = 0; i < 5; i++) setTimeout(() => this.qualitySend(peerId, { type: "qping", t: performance.now() }), i * 100);
+
+        // Transfer: 16 KB chunks, keeping at most 1 MB queued, then an end marker.
+        try {
+            const ch = pd.pc.createDataChannel("speedtest", { ordered: true });
+            ch.binaryType = "arraybuffer";
+            ch.bufferedAmountLowThreshold = 256 * 1024;
+            const chunk = new Uint8Array(16384);
+            let sent = 0;
+            const pump = () => {
+                try {
+                    while (sent < cfg.burstBytes && ch.readyState === "open" && ch.bufferedAmount < 1024 * 1024) { ch.send(chunk); sent += chunk.length; }
+                    if (sent >= cfg.burstBytes) { ch.onbufferedamountlow = null; ch.send(JSON.stringify({ end: sent })); }
+                } catch (e) {}
+            };
+            ch.onopen = pump;
+            ch.onbufferedamountlow = pump;
+        } catch (e) { q.kbps = 0; }
+
+        // Decide once both are in, or after 10 s with what there is.
+        q.timer = setTimeout(() => this.qualityDecide(peerId, true), 10000);
+    }
+
+    qualityHostMessage(peerId, d) {
+        const pd = this.peerConnections[peerId];
+        const q = pd && pd.q;
+        if (!q) return;
+        if (d.type === "qpong") {
+            q.rtts.push(performance.now() - d.t);
+            if (q.rtts.length >= 5) this.qualityDecide(peerId, false);
+        } else if (d.type === "qspeed") {
+            q.kbps = d.kbps;
+            this.qualityDecide(peerId, false);
+        } else if (d.type === "qstat") {
+            q.guestFrames = d.frames;
+        }
+    }
+
+    qualityDecide(peerId, timedOut) {
+        const cfg = this.qualityConfig();
+        const pd = this.peerConnections[peerId];
+        const q = pd && pd.q;
+        if (!q || q.done) return;
+        if (!timedOut && (q.rtts.length < 5 || q.kbps == null)) return;
+        q.done = true;
+        clearTimeout(q.timer);
+        const sorted = q.rtts.slice().sort((a, b) => a - b);
+        const rtt = sorted.length ? Math.round(sorted[Math.floor(sorted.length / 2)]) : null;
+        const mbps = q.kbps != null ? Math.round(q.kbps / 100) / 10 : null;
+        const ok = rtt != null && mbps != null && rtt <= cfg.maxRttMs && mbps >= cfg.minMbps;
+        const info = { rtt, mbps, minMbps: cfg.minMbps, maxRttMs: cfg.maxRttMs };
+        this.qualitySend(peerId, Object.assign({ type: "qresult", ok }, info));
+        this.qualityEvent(Object.assign({ role: "host", peer: peerId, name: this.peerName(peerId), state: ok ? "passed" : "rejected" }, info));
+        if (!ok) { this.qualityDrop(peerId); return; }
+        q.passedAt = performance.now();
+        if (!this._qTimer) this._qTimer = setInterval(() => this.qualityTick(), 1000);
+    }
+
+    /** Host: once a second, delivered vs sent for every guest that passed. */
+    async qualityTick() {
+        const cfg = this.qualityConfig();
+        for (const [peerId, pd] of Object.entries(this.peerConnections || {})) {
+            const q = pd && pd.q;
+            if (!q || !q.passedAt || !pd.pc) continue;
+            let sent = null, rtt = null, limit = null, best = 0;
+            try {
+                const stats = await pd.pc.getStats();
+                const byId = new Map();
+                stats.forEach((x) => byId.set(x.id, x));
+                stats.forEach((x) => {
+                    // The game's video is the larger one (a GBA's screen may also go out).
+                    if (x.type === "outbound-rtp" && x.kind === "video" && (x.frameWidth || 0) * (x.frameHeight || 0) >= best) {
+                        best = (x.frameWidth || 0) * (x.frameHeight || 0);
+                        sent = x.framesSent != null ? x.framesSent : x.framesEncoded;
+                        limit = x.qualityLimitationReason || null;
+                    }
+                    if (x.type === "transport" && x.selectedCandidatePairId) {
+                        const pair = byId.get(x.selectedCandidatePairId);
+                        if (pair && pair.currentRoundTripTime != null) rtt = Math.round(pair.currentRoundTripTime * 1000);
+                    }
+                });
+            } catch (e) { continue; }
+            if (sent == null || q.guestFrames == null) continue;
+            q.ticks.push({ sent, recv: q.guestFrames });
+            if (q.ticks.length > 4) q.ticks.shift();
+            if ((performance.now() - q.passedAt) / 1000 < cfg.graceSecs || q.ticks.length < 4) continue;
+            const a = q.ticks[0], b = q.ticks[q.ticks.length - 1];
+            const dSent = b.sent - a.sent;
+            // Too little going out to judge (a paused or very slow host).
+            const ratio = dSent >= 15 ? Math.min(1, (b.recv - a.recv) / dSent) : 1;
+            const slow = ratio < cfg.warnRatio, laggy = rtt != null && rtt > cfg.playRttMs;
+            const info = { role: "host", peer: peerId, name: this.peerName(peerId), ratio: Math.round(ratio * 100) / 100, rtt, limit, reason: slow ? "frames" : laggy ? "latency" : null };
+            if (slow || laggy) {
+                q.bad++;
+                if (q.bad === cfg.warnSecs) {
+                    q.warned = true;
+                    this.qualitySend(peerId, Object.assign({ type: "qwarn" }, info, { role: "guest" }));
+                    this.qualityEvent(Object.assign({ state: "warn" }, info));
+                } else if (q.bad >= cfg.warnSecs + cfg.kickSecs) {
+                    this.qualitySend(peerId, Object.assign({ type: "qkick" }, info, { role: "guest" }));
+                    this.qualityEvent(Object.assign({ state: "kicked" }, info));
+                    this.qualityDrop(peerId);
+                }
+            } else {
+                if (q.warned) {
+                    this.qualitySend(peerId, { type: "qok" });
+                    this.qualityEvent(Object.assign({ state: "ok" }, info));
+                }
+                q.bad = 0;
+                q.warned = false;
+            }
+        }
+    }
+
+    /** Host: end this guest's connection and don't take it back. */
+    qualityDrop(peerId) {
+        if (!this.qualityKicked) this.qualityKicked = new Set();
+        this.qualityKicked.add(peerId);
+        // A moment for the message to reach them first.
+        setTimeout(() => {
+            const pd = this.peerConnections[peerId];
+            if (pd && pd.q) clearTimeout(pd.q.timer);
+            try { if (pd && pd.pc) pd.pc.close(); } catch (e) {}
+            delete this.peerConnections[peerId];
+        }, 1500);
+    }
+
+    /** Guest: time the host's burst, report kbps (first chunk to last). */
+    qualityGuestBurst(ch) {
+        ch.binaryType = "arraybuffer";
+        let t0 = 0, t1 = 0, bytes = 0, first = 0;
+        ch.onmessage = (e) => {
+            const now = performance.now();
+            if (typeof e.data === "string") {
+                const ms = t1 - t0;
+                const kbps = ms > 0 ? Math.round(((bytes - first) * 8) / ms) : 1e6;  // all in one go: plenty
+                const host = Object.keys(this.peerConnections || {})[0];
+                if (host) this.qualitySend(host, { type: "qspeed", kbps, bytes });
+                try { ch.close(); } catch (err) {}
+                return;
+            }
+            if (!t0) { t0 = now; first = e.data.byteLength; }
+            t1 = now;
+            bytes += e.data.byteLength;
+        };
+    }
+
+    qualityGuestMessage(peerId, d) {
+        if (d.type === "qping") { this.qualitySend(peerId, { type: "qpong", t: d.t }); return; }
+        const info = { role: "guest", name: this.peerName(peerId) };
+        if (d.type === "qresult") {
+            this.qualityEvent(Object.assign({ state: d.ok ? "passed" : "rejected" }, info, { rtt: d.rtt, mbps: d.mbps, minMbps: d.minMbps, maxRttMs: d.maxRttMs }));
+            if (!d.ok) { setTimeout(() => this.leaveRoom(), 300); return; }
+            // Report the frames decoded each second, for the host's check.
+            clearInterval(this._qStatTimer);
+            this._qStatTimer = setInterval(async () => {
+                const pd = this.peerConnections[peerId];
+                if (!pd || !pd.pc) return;
+                try {
+                    const stats = await pd.pc.getStats();
+                    let frames = null, best = -1;
+                    stats.forEach((x) => {
+                        if (x.type === "inbound-rtp" && x.kind === "video" && (x.frameWidth || 0) * (x.frameHeight || 0) > best) {
+                            best = (x.frameWidth || 0) * (x.frameHeight || 0);
+                            frames = x.framesDecoded;
+                        }
+                    });
+                    if (frames != null) this.qualitySend(peerId, { type: "qstat", frames });
+                } catch (e) {}
+            }, 1000);
+        } else if (d.type === "qwarn" || d.type === "qok" || d.type === "qkick") {
+            const state = d.type === "qwarn" ? "warn" : d.type === "qok" ? "ok" : "kicked";
+            this.qualityEvent(Object.assign({ state }, info, { ratio: d.ratio, rtt: d.rtt, limit: d.limit, reason: d.reason }));
+            if (state === "kicked") setTimeout(() => this.leaveRoom(), 300);
+        }
+    }
+
+    qualityStop() {
+        clearInterval(this._qTimer);
+        this._qTimer = null;
+        clearInterval(this._qStatTimer);
+        this._qStatTimer = null;
+        this.qualityKicked = null;
+        for (const pd of Object.values(this.peerConnections || {})) if (pd && pd.q) clearTimeout(pd.q.timer);
     }
 
     /** Host: the controller port (1-3) of the guest on this connection */
@@ -2054,6 +2293,9 @@ export class Netplay {
             const answer = data.answer;
             const candidate = data.candidate;
             const requestRenegotiate = data.requestRenegotiate;
+
+            // A guest the connection check turned away or dropped: no new connection.
+            if (this.owner && sender && this.qualityKicked && this.qualityKicked.has(sender)) return;
 
             if (requestRenegotiate && this.owner && sender) {
                 try {
