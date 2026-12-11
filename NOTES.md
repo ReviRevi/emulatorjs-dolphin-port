@@ -1459,3 +1459,12 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   sparkles and a two-note chime; the program starts 40 frames later (the
   GameCube sees status 0, nothing posted, meanwhile). Display and sound go
   back to power-on values before the program starts. joyboot test: PASS.
+- GBA loader splash, second version (the user's pick from two mockups): in
+  the spirit of a console boot logo, original art. On white, a soft lavender
+  band sweeps right to left and reveals a small purple cube and "LINK BOOT"
+  (own heavy slanted 7x9 letterforms, 2x); a row of 24 dots under them fills
+  with the real transfer progress, each dot the next color of a rainbow
+  (red to violet); once the program is in (and the sweep is over), a shine
+  passes over cube and wordmark with the two-note chime, and the program
+  starts 40 frames later. Mode 4, redrawn per frame, only changed halfwords
+  written. joyboot test: PASS.
