@@ -224,7 +224,7 @@ index 8b42485..acabe16 100644
                          if (pressed2) {
                              this.dispatchEvent('buttondown', {index: buttonIndex, label: this.getButtonLabel(buttonIndex), gamepadIndex: gamepad.index});
 diff --git a/data/src/netplay.js b/data/src/netplay.js
-index af46759..db9e0b6 100644
+index af46759..1fe4f2e 100644
 --- a/data/src/netplay.js
 +++ b/data/src/netplay.js
 @@ -408,6 +408,9 @@ export class Netplay {
@@ -353,7 +353,7 @@ index af46759..db9e0b6 100644
                  }
              };
          } else {
-@@ -1144,16 +1184,34 @@ export class Netplay {
+@@ -1144,16 +1184,35 @@ export class Netplay {
                  this._dlog("[NETPLAY HOST] Added", t.kind, "track to peer connection, enabled:", t.enabled, "readyState:", t.readyState);
              });
  
@@ -377,12 +377,12 @@ index af46759..db9e0b6 100644
                  const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
                  if (sender) {
                      const p = sender.getParameters();
--                    p.degradationPreference = "maintain-framerate";
 +                    // A ceiling, not a target: WebRTC's congestion control goes
-+                    // lower on its own when the connection can't carry it, and
-+                    // "balanced" gives up a little frame rate and a little
-+                    // sharpness each instead of all sharpness.
-+                    p.degradationPreference = "balanced";
++                    // lower on its own when the connection can't carry it.
++                    // "maintain-framerate": when the encoder must hold back
++                    // (bandwidth or the host's CPU), it gives up sharpness and
++                    // keeps the frame rate; for games, smooth beats sharp.
+                     p.degradationPreference = "maintain-framerate";
                      if (!p.encodings || !p.encodings.length) p.encodings = [{}];
 -                    p.encodings[0].maxBitrate = 1800000;
 -                    p.encodings[0].maxFramerate = 30;
@@ -391,7 +391,7 @@ index af46759..db9e0b6 100644
                      p.encodings[0].priority = "high";
                      p.encodings[0].networkPriority = "high";
                      p.encodings[0].scaleResolutionDownBy = 1.0;
-@@ -1189,7 +1247,6 @@ export class Netplay {
+@@ -1189,7 +1248,6 @@ export class Netplay {
          pc.onconnectionstatechange = () => {
              if (pc.connectionState === "connected") {
                  this.webRtcReady = true;
@@ -399,7 +399,7 @@ index af46759..db9e0b6 100644
                  if (this.peerConnections[peerId]) this.peerConnections[peerId].usingRelay = usingRelay;
                  if (this._dcTimer) { clearTimeout(this._dcTimer); this._dcTimer = null; }
                  return;
-@@ -1252,11 +1309,35 @@ export class Netplay {
+@@ -1252,11 +1310,35 @@ export class Netplay {
              }
  
              if (t.kind === "video") {
@@ -438,16 +438,15 @@ index af46759..db9e0b6 100644
  
                  // Minimize the receiver-side jitter buffer. Default is ~200ms+,
                  // which adds perceived input lag. 0 tells the browser to target
-@@ -1303,14 +1384,15 @@ export class Netplay {
+@@ -1303,14 +1385,15 @@ export class Netplay {
              const p = sender.getParameters();
              if (!p.encodings || !p.encodings.length) p.encodings = [{}];
  
 -            // Framerate matters more than resolution for gameplay perception.
--            p.degradationPreference = "maintain-framerate";
--            p.encodings[0].maxFramerate = 30;
 +            // Ceilings (see above): direct connections up to 5 Mbps, relayed
 +            // ones (a TURN server's bandwidth) up to 1.5.
-+            p.degradationPreference = "balanced";
+             p.degradationPreference = "maintain-framerate";
+-            p.encodings[0].maxFramerate = 30;
 +            p.encodings[0].maxFramerate = 60;
  
              if (usingRelay) {
@@ -459,7 +458,7 @@ index af46759..db9e0b6 100644
              }
  
              p.encodings[0].scaleResolutionDownBy = 1.0;
-@@ -1446,6 +1528,8 @@ export class Netplay {
+@@ -1446,6 +1529,8 @@ export class Netplay {
  
          if (this._leaving) return;
          this._leaving = true;
@@ -468,7 +467,7 @@ index af46759..db9e0b6 100644
  
          this.updateNetplayUI(false);
          clearTimeout(this.connectionTimeout);
-@@ -1533,6 +1617,11 @@ export class Netplay {
+@@ -1533,6 +1618,11 @@ export class Netplay {
          }
          this.peerConnections = {};
  
@@ -480,7 +479,7 @@ index af46759..db9e0b6 100644
          if (this.video) {
              try { this.video.srcObject = null; } catch (e) {}
              this.video = null;
-@@ -1585,8 +1674,105 @@ export class Netplay {
+@@ -1585,8 +1675,111 @@ export class Netplay {
              this.emu.gameManager.functions.simulateInput(pidx, index, value);
          } else {
              this.emu.gameManager.functions.simulateInput(pidx, index, value);
@@ -520,7 +519,8 @@ index af46759..db9e0b6 100644
 +    /**
 +     * Per peer: { peer, state, ice, local, remote (candidate types of the
 +     * path in use: host / srflx / prflx / relay), gathered (types this side
-+     * found), framesIn/Out, fpsIn/Out, bytesIn/Out, w, h }.
++     * found), framesIn/Out, fpsIn/Out, bytesIn/Out, w, h, codec, coder (the
++     * en/decoder), limit (host: why the encoder holds back), dropped (guest) }.
 +     */
 +    async diagnostics() {
 +        const out = [];
@@ -551,14 +551,19 @@ index af46759..db9e0b6 100644
 +                        checks.sent += x.requestsSent || 0;
 +                        checks.answered += x.responsesReceived || 0;
 +                    }
-+                    if (x.type === "inbound-rtp" && x.kind === "video") Object.assign(r, { framesIn: x.framesDecoded, fpsIn: x.framesPerSecond, bytesIn: x.bytesReceived, w: x.frameWidth, h: x.frameHeight });
-+                    if (x.type === "outbound-rtp" && x.kind === "video") Object.assign(r, { framesOut: x.framesEncoded, fpsOut: x.framesPerSecond, bytesOut: x.bytesSent, w: x.frameWidth, h: x.frameHeight });
++                    // Video: frames, rate, size, the codec, and which en/decoder
++                    // (hardware, or software such as OpenH264 / libvpx).
++                    // limit: why the encoder is holding back (cpu, bandwidth,
++                    // other, none); dropped: frames the guest couldn't show.
++                    if (x.type === "inbound-rtp" && x.kind === "video") Object.assign(r, { framesIn: x.framesDecoded, fpsIn: x.framesPerSecond, bytesIn: x.bytesReceived, w: x.frameWidth, h: x.frameHeight, dropped: x.framesDropped, coder: x.decoderImplementation, codecId: x.codecId });
++                    if (x.type === "outbound-rtp" && x.kind === "video") Object.assign(r, { framesOut: x.framesEncoded, fpsOut: x.framesPerSecond, bytesOut: x.bytesSent, w: x.frameWidth, h: x.frameHeight, limit: x.qualityLimitationReason, coder: x.encoderImplementation, codecId: x.codecId });
 +                });
 +                if (!pair) stats.forEach((x) => { if (x.type === "candidate-pair" && x.nominated && x.state === "succeeded") pair = x; });
 +                if (pair) {
 +                    r.local = byId.get(pair.localCandidateId)?.candidateType || null;
 +                    r.remote = byId.get(pair.remoteCandidateId)?.candidateType || null;
 +                }
++                if (r.codecId) { r.codec = (byId.get(r.codecId)?.mimeType || "").replace(/^video\//, "") || null; delete r.codecId; }
 +                r.gathered = [...types];
 +                r.remoteGathered = [...remoteTypes];
 +                r.checks = checks;
@@ -587,7 +592,7 @@ index af46759..db9e0b6 100644
      }
  
      /** Fetch available rooms from server */
-@@ -1594,7 +1780,7 @@ export class Netplay {
+@@ -1594,7 +1787,7 @@ export class Netplay {
          if (!this.url) return Promise.resolve({});
          const params = new URLSearchParams({
              domain: window.location.host,
@@ -596,7 +601,7 @@ index af46759..db9e0b6 100644
          });
          return fetch(this.url + "/list?" + params.toString())
              .then((res) => res.text())
-@@ -1791,10 +1977,18 @@ export class Netplay {
+@@ -1791,10 +1984,18 @@ export class Netplay {
          if (!this.url) { this.emu.frontend.displayMessage("Network error", 5000); return; }
  
          this.previousPlayers = {};
@@ -617,7 +622,7 @@ index af46759..db9e0b6 100644
          this.socket.on("disconnect", () => { this.leaveRoom(); });
  
          // Handle player list updates
-@@ -1814,6 +2008,20 @@ export class Netplay {
+@@ -1814,6 +2015,20 @@ export class Netplay {
  
              this.previousPlayers = users;
              this.players = users;
@@ -638,7 +643,7 @@ index af46759..db9e0b6 100644
              this.updatePlayersTable();
              this.chatRefreshRecipients();
  
-@@ -1942,7 +2150,7 @@ export class Netplay {
+@@ -1942,7 +2157,7 @@ export class Netplay {
          this.maxPlayers = mp;
          this.extra = {
              domain: window.location.host,
@@ -647,7 +652,7 @@ index af46759..db9e0b6 100644
              room_name: rn,
              player_name: this.name,
              userid: this.playerID,
-@@ -1953,7 +2161,7 @@ export class Netplay {
+@@ -1953,7 +2168,7 @@ export class Netplay {
  
          this.startSocketIO(() => {
              this.socket.emit("open-room", { extra: this.extra, maxPlayers: mp, password: pw }, (e) => {
@@ -656,7 +661,7 @@ index af46759..db9e0b6 100644
                  this.roomJoined(true, rn, pw, sid);
              });
          });
-@@ -1970,7 +2178,7 @@ export class Netplay {
+@@ -1970,7 +2185,7 @@ export class Netplay {
          this.maxPlayers = mp;
          this.extra = {
              domain: window.location.host,
@@ -665,7 +670,7 @@ index af46759..db9e0b6 100644
              room_name: rn,
              player_name: this.name,
              userid: this.playerID,
-@@ -1981,7 +2189,11 @@ export class Netplay {
+@@ -1981,7 +2196,11 @@ export class Netplay {
  
          this.startSocketIO(() => {
              this.socket.emit("join-room", { extra: this.extra, password: pw }, (e, u) => {

@@ -11463,10 +11463,10 @@ index 0000000000..a61222af21
 +}  // namespace WGPU
 diff --git a/Source/Core/VideoBackends/WebGPU/WGPURuntime.js b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
 new file mode 100644
-index 0000000000..867cd31c0a
+index 0000000000..105fcee285
 --- /dev/null
 +++ b/Source/Core/VideoBackends/WebGPU/WGPURuntime.js
-@@ -0,0 +1,1277 @@
+@@ -0,0 +1,1315 @@
 +// WebGPU backend runtime for Dolphin (browser side). Evaluated once with `env`:
 +//   env.heap()  -> current HEAPU8      env.gl() -> current WebGL context (RetroArch's)
 +//   env.GL      -> Emscripten GL object tables    env.str(ptr) -> UTF8ToString
@@ -12216,9 +12216,10 @@ index 0000000000..867cd31c0a
 +  document.body.appendChild(c);
 +  var k = c.getContext('webgpu'), src = o.f.depth ? shadowOf(o) : o;
 +  if (src.f.name !== 'rgba8unorm' && src.f.name !== 'bgra8unorm') return 'format ' + src.f.name;
-+  k.configure({ device: dev, format: src.f.name, usage: GPUTextureUsage.COPY_DST, alphaMode: 'opaque' });
-+  endPass();
-+  enc().copyTextureToTexture({ texture: src.t }, { texture: k.getCurrentTexture() }, [o.w, o.h, 1]);
++  var cf = src === o ? canvasFormat(src.f.name) : src.f.name;
++  k.configure({ device: dev, format: cf, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, alphaMode: 'opaque' });
++  if (src === o) toCanvas(o, k.getCurrentTexture());
++  else { endPass(); enc().copyTextureToTexture({ texture: src.t }, { texture: k.getCurrentTexture() }, [o.w, o.h, 1]); }
 +  submit();
 +  return 'ok';
 +};
@@ -12637,6 +12638,46 @@ index 0000000000..867cd31c0a
 +    rbW = w; rbH = h; rbFresh = true;
 +  }, function() { b.busy = false; });
 +}
++// Frames into a WebGPU canvas. The canvas takes the device's preferred format
++// (bgra8unorm on Macs and most desktops): Chrome converts a canvas in any other
++// format behind the scenes, and warns about it. Same format as the frame: a
++// plain copy. Different: one full-screen triangle draws the frame into it
++// (textureLoad, pixel for pixel; a shader reads colours as colours, so the
++// byte order doesn't matter). A pipeline per canvas format, made once.
++var PREFERRED = typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.getPreferredCanvasFormat
++  ? navigator.gpu.getPreferredCanvasFormat() : null;
++var blitModule = null, blitPipes = {};
++function canvasFormat(frameFmt) {
++  return PREFERRED === 'bgra8unorm' || PREFERRED === 'rgba8unorm' ? PREFERRED : frameFmt;
++}
++function toCanvas(o, tex) {
++  endPass();
++  var fmt = tex.format;
++  if (fmt === o.f.name) { enc().copyTextureToTexture({ texture: o.t }, { texture: tex }, [o.w, o.h, 1]); return; }
++  var p = blitPipes[fmt];
++  if (!p) {
++    if (!blitModule) blitModule = dev.createShaderModule({ code:
++      '@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n' +
++      '  var p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));\n' +
++      '  return vec4f(p[i], 0, 1);\n}\n' +
++      '@group(0) @binding(0) var src: texture_2d<f32>;\n' +
++      '@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {\n' +
++      '  return vec4f(textureLoad(src, vec2i(pos.xy), 0).rgb, 1.0);\n}\n' });
++    p = blitPipes[fmt] = dev.createRenderPipeline({
++      layout: 'auto',
++      vertex: { module: blitModule, entryPoint: 'vs' },
++      fragment: { module: blitModule, entryPoint: 'fs', targets: [{ format: fmt }] },
++      primitive: { topology: 'triangle-list' },
++    });
++  }
++  var bg = dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: view(o, 'rt') }] });
++  var rp = enc().beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
++  rp.setPipeline(p);
++  rp.setBindGroup(0, bg);
++  rp.draw(3);
++  rp.end();
++}
++
 +// GPU worker: frames go to the page as ImageBitmaps over a BroadcastChannel;
 +// the main thread draws the latest one into RetroArch's framebuffer.
 +var frameChan = false, foc = null, fctx = null, ffmt = null;
@@ -12647,12 +12688,11 @@ index 0000000000..867cd31c0a
 +  if (!foc) foc = new OffscreenCanvas(o.w, o.h);
 +  if (foc.width !== o.w || foc.height !== o.h) { foc.width = o.w; foc.height = o.h; ffmt = null; }
 +  if (!fctx) fctx = foc.getContext('webgpu');
-+  if (ffmt !== o.f.name) {
-+    ffmt = o.f.name;
++  if (ffmt !== canvasFormat(o.f.name)) {
++    ffmt = canvasFormat(o.f.name);
 +    fctx.configure({ device: dev, format: ffmt, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, alphaMode: 'opaque' });
 +  }
-+  endPass();
-+  enc().copyTextureToTexture({ texture: o.t }, { texture: fctx.getCurrentTexture() }, [o.w, o.h, 1]);
++  toCanvas(o, fctx.getCurrentTexture());
 +  submit();
 +  var bmp = foc.transferToImageBitmap();
 +  postMessage({ wgpuFrame: 1, b: bmp, w: o.w, h: o.h }, [bmp]);
@@ -12679,12 +12719,11 @@ index 0000000000..867cd31c0a
 +    if (!bc) bc = new OffscreenCanvas(o.w, o.h);
 +    if (bc.width !== o.w || bc.height !== o.h) { bc.width = o.w; bc.height = o.h; bfmt = null; }
 +    if (!bctx) bctx = bc.getContext('webgpu');
-+    if (bfmt !== o.f.name) {
-+      bfmt = o.f.name;
++    if (bfmt !== canvasFormat(o.f.name)) {
++      bfmt = canvasFormat(o.f.name);
 +      bctx.configure({ device: dev, format: bfmt, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, alphaMode: 'opaque' });
 +    }
-+    endPass();
-+    enc().copyTextureToTexture({ texture: o.t }, { texture: bctx.getCurrentTexture() }, [o.w, o.h, 1]);
++    toCanvas(o, bctx.getCurrentTexture());
 +    submit();
 +    try { bmp = bc.transferToImageBitmap(); } catch (e) { bmp = null; }
 +  } else if (useCanvas) {
@@ -12693,12 +12732,11 @@ index 0000000000..867cd31c0a
 +      if (globalThis.DOLPHIN_WEBGPU_SHOW) { cv.style.cssText = 'position:fixed;left:0;top:0;width:480px;z-index:99999;border:2px solid red'; document.body.appendChild(cv); }
 +    }
 +    if (cv.width !== o.w || cv.height !== o.h) { cv.width = o.w; cv.height = o.h; cfmt = null; }
-+    if (cfmt !== o.f.name) {
-+      cfmt = o.f.name;
++    if (cfmt !== canvasFormat(o.f.name)) {
++      cfmt = canvasFormat(o.f.name);
 +      cctx.configure({ device: dev, format: cfmt, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT, alphaMode: 'opaque' });
 +    }
-+    endPass();
-+    enc().copyTextureToTexture({ texture: o.t }, { texture: cctx.getCurrentTexture() }, [o.w, o.h, 1]);
++    toCanvas(o, cctx.getCurrentTexture());
 +    submit();
 +  } else {
 +    readbackFrame(o);

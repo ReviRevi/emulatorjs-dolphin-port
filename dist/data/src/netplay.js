@@ -1205,10 +1205,11 @@ export class Netplay {
                 if (sender) {
                     const p = sender.getParameters();
                     // A ceiling, not a target: WebRTC's congestion control goes
-                    // lower on its own when the connection can't carry it, and
-                    // "balanced" gives up a little frame rate and a little
-                    // sharpness each instead of all sharpness.
-                    p.degradationPreference = "balanced";
+                    // lower on its own when the connection can't carry it.
+                    // "maintain-framerate": when the encoder must hold back
+                    // (bandwidth or the host's CPU), it gives up sharpness and
+                    // keeps the frame rate; for games, smooth beats sharp.
+                    p.degradationPreference = "maintain-framerate";
                     if (!p.encodings || !p.encodings.length) p.encodings = [{}];
                     p.encodings[0].maxBitrate = 5000000;
                     p.encodings[0].maxFramerate = 60;
@@ -1386,7 +1387,7 @@ export class Netplay {
 
             // Ceilings (see above): direct connections up to 5 Mbps, relayed
             // ones (a TURN server's bandwidth) up to 1.5.
-            p.degradationPreference = "balanced";
+            p.degradationPreference = "maintain-framerate";
             p.encodings[0].maxFramerate = 60;
 
             if (usingRelay) {
@@ -1709,7 +1710,8 @@ export class Netplay {
     /**
      * Per peer: { peer, state, ice, local, remote (candidate types of the
      * path in use: host / srflx / prflx / relay), gathered (types this side
-     * found), framesIn/Out, fpsIn/Out, bytesIn/Out, w, h }.
+     * found), framesIn/Out, fpsIn/Out, bytesIn/Out, w, h, codec, coder (the
+     * en/decoder), limit (host: why the encoder holds back), dropped (guest) }.
      */
     async diagnostics() {
         const out = [];
@@ -1740,14 +1742,19 @@ export class Netplay {
                         checks.sent += x.requestsSent || 0;
                         checks.answered += x.responsesReceived || 0;
                     }
-                    if (x.type === "inbound-rtp" && x.kind === "video") Object.assign(r, { framesIn: x.framesDecoded, fpsIn: x.framesPerSecond, bytesIn: x.bytesReceived, w: x.frameWidth, h: x.frameHeight });
-                    if (x.type === "outbound-rtp" && x.kind === "video") Object.assign(r, { framesOut: x.framesEncoded, fpsOut: x.framesPerSecond, bytesOut: x.bytesSent, w: x.frameWidth, h: x.frameHeight });
+                    // Video: frames, rate, size, the codec, and which en/decoder
+                    // (hardware, or software such as OpenH264 / libvpx).
+                    // limit: why the encoder is holding back (cpu, bandwidth,
+                    // other, none); dropped: frames the guest couldn't show.
+                    if (x.type === "inbound-rtp" && x.kind === "video") Object.assign(r, { framesIn: x.framesDecoded, fpsIn: x.framesPerSecond, bytesIn: x.bytesReceived, w: x.frameWidth, h: x.frameHeight, dropped: x.framesDropped, coder: x.decoderImplementation, codecId: x.codecId });
+                    if (x.type === "outbound-rtp" && x.kind === "video") Object.assign(r, { framesOut: x.framesEncoded, fpsOut: x.framesPerSecond, bytesOut: x.bytesSent, w: x.frameWidth, h: x.frameHeight, limit: x.qualityLimitationReason, coder: x.encoderImplementation, codecId: x.codecId });
                 });
                 if (!pair) stats.forEach((x) => { if (x.type === "candidate-pair" && x.nominated && x.state === "succeeded") pair = x; });
                 if (pair) {
                     r.local = byId.get(pair.localCandidateId)?.candidateType || null;
                     r.remote = byId.get(pair.remoteCandidateId)?.candidateType || null;
                 }
+                if (r.codecId) { r.codec = (byId.get(r.codecId)?.mimeType || "").replace(/^video\//, "") || null; delete r.codecId; }
                 r.gathered = [...types];
                 r.remoteGathered = [...remoteTypes];
                 r.checks = checks;

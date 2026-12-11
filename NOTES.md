@@ -1578,3 +1578,25 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   (`_captureHostAudio`) and emulator.js (`collectScreenRecordingMediaTracks`)
   check it first. Browser check (menu.dff): capture connects, 1 audio track,
   recorder stream has audio.
+
+## WebGPU canvases in the device's preferred format; netplay keeps its frame rate (2026-12-10)
+
+- **Canvas format:** frames left Dolphin through a hidden WebGPU canvas with a
+  plain texture copy, which needs the canvas in the frame's format
+  (rgba8unorm). Macs (and most desktops) prefer bgra8unorm, so Chrome added a
+  conversion pass and warned ("WebGPU canvas configured with a different
+  format than is preferred by this device"). WGPURuntime.js `toCanvas()`:
+  canvases now take `navigator.gpu.getPreferredCanvasFormat()`; same format
+  as the frame: the plain copy, as before; different: one full-screen
+  triangle (textureLoad, pixel for pixel; a pipeline per format). Used by the
+  desktop canvas, the phone ImageBitmap path, the GPU-worker channel and
+  `_show`. Check: a 37x23 pattern through the draw path into a bgra8unorm
+  canvas reads back exact (0 of 3404 values off); the game runs in both
+  present modes with bgra8unorm faked. The phone path's "shared image is not
+  being accessed" WebGL errors (124 in 5 s) are the same with and without it:
+  this box's software GPU, not this change.
+- **Netplay:** `degradationPreference` "maintain-framerate" (was "balanced"):
+  when the encoder must hold back it drops sharpness, not frames.
+  `diagnostics()` adds codec, coder (the en/decoder: OpenH264 or libvpx are
+  software), limit (host: qualityLimitationReason, cpu / bandwidth) and
+  dropped (guest); the arcade's net line shows them.
