@@ -30,10 +30,117 @@ index 73ff846452..77085ee90c 100644
        } else if (!state && RPE.sentinelPromise) {
           try {
 diff --git a/emscripten/library_rwebaudio.js b/emscripten/library_rwebaudio.js
-index d97bfead0b..81ea50e606 100644
+index d97bfead0b..559683d3b6 100644
 --- a/emscripten/library_rwebaudio.js
 +++ b/emscripten/library_rwebaudio.js
-@@ -59,18 +59,31 @@ var LibraryRWebAudio = {
+@@ -15,7 +15,81 @@ var LibraryRWebAudio = {
+       latency: 0,
+       virtualBufferFrames: 0,
+       currentTimeDiff: 0,
+-      extraLatencySec: 0
++      extraLatencySec: 0,
++      /* AudioWorklet path (see RWebAudioWorkletSetup): a SharedArrayBuffer
++       * ring the emulator writes and the audio thread reads. */
++      ring: null,      /* Float32Array, interleaved stereo */
++      ringCtl: null,   /* Int32Array: [0] written, [1] released, [2] underruns, [3] speed x1000, [4] consumed */
++      ringFrames: 0,
++      worklet: null
++   },
++
++   /* The worklet (rwaWorklet below, kept as a string so the build leaves it
++    * alone): WSOLA time stretch plus click-free underruns, on the browser's
++    * audio thread. At full speed it passes the input through untouched. */
++   $RWebAudioWorkletSource: function() {
++      return "function rwaWorklet() {\n  /* Plays the emulator's ring buffer on the audio thread.\n   *\n   * WSOLA time stretch: output is built from Hann-windowed grains of N frames\n   * at a fixed output hop of N/2 (50% overlap, so the windows sum to exactly\n   * 1). While the ring holds a healthy amount the grains are taken back to\n   * back from the input, which reconstructs it exactly. When it runs low\n   * (the emulator is below full speed and makes too little audio) the input\n   * hop shrinks, down to half, and each grain is placed where it best lines\n   * up with the previous grain's natural continuation, so the sound slows at\n   * its own pitch instead of breaking up.\n   *\n   * Underruns: with too little input for a grain, the previous grain's tail\n   * (a falling half-window) finishes on its own and silence follows; playback\n   * restarts after a cushion with a rising half-window. No clicks either way. */\n  class RWARing extends AudioWorkletProcessor {\n    constructor(o) {\n      super();\n      const p = o.processorOptions;\n      this.ring = new Float32Array(p.ring);\n      this.ctl = new Int32Array(p.ctl);   /* [0] written, [1] released (may be overwritten), [2] underruns,\n                                            [3] speed x1000, [4] consumed (for latency accounting) */\n      this.mask = p.frames - 1;\n      const N = p.grain & ~1;\n      this.N = N; this.H = N >> 1;\n      this.tol = p.tol;                    /* search range, frames each way */\n      this.full = p.full;                  /* smoothed fill at which speed is 1 */\n      this.low = p.low;                    /* smoothed fill at which speed is minSpeed */\n      this.minSpeed = p.minSpeed;\n      /* per-grain smoothing of the fill: quick to fall (slow down in time),\n       * slow to rise (speed back up gently) */\n      this.alphaDown = 1 - Math.exp(-(N >> 1) / p.smoothDown);\n      this.alphaUp = 1 - Math.exp(-(N >> 1) / p.smoothUp);\n      this.fillS = p.full;\n      this.hyst = p.hyst;                  /* at speed 1, stay there until fill < full - hyst */\n      this.speed = 1;\n      this.prebuf = p.prebuf;\n      this.win = new Float32Array(N);\n      for (let n = 0; n < N; n++) this.win[n] = 0.5 - 0.5 * Math.cos(2 * Math.PI * n / N);\n      this.tailL = new Float32Array(this.H); this.tailR = new Float32Array(this.H);\n      this.outL = new Float32Array(this.H); this.outR = new Float32Array(this.H);\n      this.outPos = this.H;                /* output FIFO empty */\n      this.rd = Atomics.load(this.ctl, 1); /* absolute frame of relative position 0 */\n      this.nat = 0;                        /* natural continuation of the last grain (relative) */\n      this.pos = 0;                        /* nominal input position (relative) */\n      this.playing = false;\n    }\n    /* mono sample at relative position i (for alignment only) */\n    m(i) { const k = ((this.rd + i) & this.mask) * 2; return this.ring[k] + this.ring[k + 1]; }\n    corr(a, b, len, step) {\n      let s = 0;\n      for (let n = 0; n < len; n += step) s += this.m(a + n) * this.m(b + n);\n      return s;\n    }\n    grain() {\n      const N = this.N, H = this.H, tol = this.tol;\n      const avail = (Atomics.load(this.ctl, 0) - this.rd) | 0;\n      const fill = avail - this.nat;\n      let start;\n      if (!this.playing) {\n        if (fill < this.prebuf) return false;\n        this.playing = true; this.fillS = fill;\n        this.tailL.fill(0); this.tailR.fill(0);\n        start = this.nat; this.pos = start; this.speed = 0;\n        Atomics.store(this.ctl, 3, 1000);\n      } else {\n        if (fill < N) { this.playing = false; Atomics.add(this.ctl, 2, 1); return false; }\n        this.fillS += (fill < this.fillS ? this.alphaDown : this.alphaUp) * (fill - this.fillS);\n        let speed = this.minSpeed + (1 - this.minSpeed) * (this.fillS - this.low) / (this.full - this.low);\n        if (this.speed === 1 && this.fillS > this.full - this.hyst) speed = 1;\n        if (speed >= 1) {\n          start = this.nat; this.pos = start;  /* exact passthrough */\n          speed = 1;\n        } else {\n          if (speed < this.minSpeed) speed = this.minSpeed;\n          this.pos += Math.round(H * speed);\n          /* fill >= N keeps start = nat valid, and lo <= nat <= avail - N */\n          const lo = Math.max(0, this.pos - tol), hi = Math.min(this.pos + tol, avail - N);\n          const len = H;\n          /* coarse search every 4 frames on a 1-in-4 correlation, then refine */\n          let best = lo, bestC = -Infinity;\n          for (let c = lo; c <= hi; c += 4) {\n            const v = this.corr(c, this.nat, len, 4);\n            if (v > bestC) { bestC = v; best = c; }\n          }\n          const c0 = best;\n          for (let c = Math.max(lo, c0 - 3); c <= Math.min(hi, c0 + 3); c++) {\n            const v = this.corr(c, this.nat, len, 2);\n            if (c === Math.max(lo, c0 - 3) || v > bestC) { bestC = v; best = c; }\n          }\n          start = best;\n        }\n        this.speed = speed;\n        Atomics.store(this.ctl, 3, Math.round(speed * 1000));\n      }\n      /* overlap-add: out = old tail + first half; new tail = second half */\n      const ring = this.ring, mask = this.mask, win = this.win, rd = this.rd;\n      for (let n = 0; n < H; n++) {\n        const k = ((rd + start + n) & mask) * 2;\n        this.outL[n] = this.tailL[n] + ring[k] * win[n];\n        this.outR[n] = this.tailR[n] + ring[k + 1] * win[n];\n        const k2 = ((rd + start + H + n) & mask) * 2;\n        this.tailL[n] = ring[k2] * win[H + n];\n        this.tailR[n] = ring[k2 + 1] * win[H + n];\n      }\n      this.nat = start + H;\n      Atomics.store(this.ctl, 4, (this.rd + this.nat) | 0);\n      /* release what no later grain or search can touch */\n      const keep = Math.min(this.nat, this.pos - tol);\n      if (keep > 0) {\n        this.rd = (this.rd + keep) | 0;\n        this.nat -= keep; this.pos -= keep;\n        Atomics.store(this.ctl, 1, this.rd);\n      }\n      return true;\n    }\n    process(inputs, outputs) {\n      const L = outputs[0][0], R = outputs[0][1] || outputs[0][0];\n      for (let i = 0; i < L.length; i++) {\n        if (this.outPos >= this.H) {\n          if (!this.grain()) {\n            /* no grain: let the tail finish, then silence */\n            this.outL.set(this.tailL); this.outR.set(this.tailR);\n            this.tailL.fill(0); this.tailR.fill(0);\n          }\n          this.outPos = 0;\n        }\n        L[i] = this.outL[this.outPos]; R[i] = this.outR[this.outPos]; this.outPos++;\n      }\n      return true;\n    }\n  }\n  registerProcessor('rwa-ring', RWARing);\n}\n" + "\nrwaWorklet();\n";
++   },
++
++   /* Starts the worklet path if the page allows it (cross-origin isolated:
++    * true for the threaded cores). Until the module has loaded, and on any
++    * failure, the buffer-source path below is used. */
++   $RWebAudioWorkletSetup__deps: ["$RWebAudioWorkletSource", "$RWebAudioRingFill"],
++   $RWebAudioWorkletSetup: function() {
++      /* Debug readout for the console / tests. */
++      Module["rwebaudioStats"] = function() {
++         return RWA.ring ? { path: "worklet", fill: RWebAudioRingFill(), target: RWA.virtualBufferFrames,
++                             underruns: Atomics.load(RWA.ringCtl, 2), speed: Atomics.load(RWA.ringCtl, 3) / 1000,
++                             rate: RWA.context.sampleRate }
++                         : { path: "buffersource", rate: RWA.context ? RWA.context.sampleRate : 0 };
++      };
++      /* window.EJS_audioWorklet = false keeps the old buffer-source path. */
++      if (self.EJS_audioWorklet === false) return;
++      if (typeof SharedArrayBuffer === "undefined" || !self.crossOriginIsolated ||
++          !RWA.context.audioWorklet || typeof AudioWorkletNode === "undefined") return;
++      var ctx = RWA.context, rate = ctx.sampleRate;
++      var frames = 1;
++      while (frames < RWA.virtualBufferFrames * 2 + 4096) frames <<= 1;
++      var ringBuf = new SharedArrayBuffer(frames * 2 * 4), ctlBuf = new SharedArrayBuffer(32);
++      var url = URL.createObjectURL(new Blob([RWebAudioWorkletSource()], { type: "application/javascript" }));
++      ctx.audioWorklet.addModule(url).then(function() {
++         if (RWA.context !== ctx) return;
++         var node = new AudioWorkletNode(ctx, "rwa-ring", {
++            numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
++            processorOptions: {
++               ring: ringBuf, ctl: ctlBuf, frames: frames,
++               grain: Math.round(rate * 0.020),      /* 20 ms grains, 10 ms hop */
++               tol: Math.round(rate * 0.006),        /* splice search, +-6 ms */
++               /* speed 1 at >= 3/4 of the latency target queued (48 ms of
++                * 64), half speed at <= 30 ms; stays 1 until 6 ms below */
++               full: Math.round(RWA.virtualBufferFrames * 0.75),
++               low: Math.round(Math.min(rate * 0.030, RWA.virtualBufferFrames * 0.47)),
++               hyst: Math.round(rate * 0.006),
++               minSpeed: 0.5,
++               smoothDown: Math.round(rate * 0.05),
++               smoothUp: Math.round(rate * 0.2),
++               prebuf: Math.round(rate * 0.03)       /* restart cushion after an underrun */
++            }
++         });
++         node.connect(ctx.destination);
++         RWA.ring = new Float32Array(ringBuf);
++         RWA.ringCtl = new Int32Array(ctlBuf);
++         RWA.ringFrames = frames;
++         RWA.worklet = node;
++         console.log("[rwebaudio] AudioWorklet ring: " + frames + " frames, latency " + RWA.virtualBufferFrames);
++      }).catch(function(e) {
++         console.warn("[rwebaudio] AudioWorklet unavailable, using buffer sources: " + e);
++      }).finally(function() { URL.revokeObjectURL(url); });
++   },
++
++   /* Frames queued and not yet played (for the latency target). */
++   $RWebAudioRingFill: function() {
++      return (Atomics.load(RWA.ringCtl, 0) - Atomics.load(RWA.ringCtl, 4)) | 0;
++   },
++   /* Frames the writer may not overwrite yet (the worklet keeps a little
++    * already-played input for its splice search). */
++   $RWebAudioRingHeld: function() {
++      return (Atomics.load(RWA.ringCtl, 0) - Atomics.load(RWA.ringCtl, 1)) | 0;
+    },
+ 
+    /* AudioContext.currentTime can be inaccurate: https://bugzilla.mozilla.org/show_bug.cgi?id=901247 */
+@@ -32,7 +106,7 @@ var LibraryRWebAudio = {
+       return RWA.contextRunning;
+    },
+ 
+-   RWebAudioInit__deps: ["$RWebAudioStateChangeCB", "platform_emscripten_get_browser"],
++   RWebAudioInit__deps: ["$RWebAudioStateChangeCB", "platform_emscripten_get_browser", "$RWebAudioWorkletSetup"],
+    RWebAudioInit: function(latency) {
+       var ac = window.AudioContext || window.webkitAudioContext;
+       if (!ac) return 0;
+@@ -46,6 +120,8 @@ var LibraryRWebAudio = {
+       RWA.context.addEventListener("statechange", RWebAudioStateChangeCB);
+       RWebAudioStateChangeCB();
+       RWA.extraLatencySec = (_platform_emscripten_get_browser() == RWA.PLATFORM_EMSCRIPTEN_BROWSER_CHROMIUM) ? RWA.EXTRA_LATENCY_SEC_CHROME : RWA.EXTRA_LATENCY_SEC_NONCHROME;
++      RWA.ring = RWA.ringCtl = RWA.worklet = null;
++      try { RWebAudioWorkletSetup(); } catch (e) { console.warn("[rwebaudio] AudioWorklet setup failed: " + e); }
+ 
+       return 1;
+    },
+@@ -54,23 +130,52 @@ var LibraryRWebAudio = {
+       return RWA.context.sampleRate;
+    },
+ 
+-   RWebAudioQueueBuffer__deps: ["$RWebAudioGetCurrentTime", "RWebAudioResumeCtx", "RWebAudioWriteAvailFrames"],
++   RWebAudioQueueBuffer__deps: ["$RWebAudioGetCurrentTime", "RWebAudioResumeCtx", "RWebAudioWriteAvailFrames", "$RWebAudioRingHeld"],
+    RWebAudioQueueBuffer: function(num_frames, left, right) {
        if (RWA.nonblock && _RWebAudioWriteAvailFrames() < num_frames) return 0;
        if (!_RWebAudioResumeCtx()) return 0;
  
@@ -49,6 +156,22 @@ index d97bfead0b..81ea50e606 100644
 -      var startTime = RWA.endTime > currentTime ? RWA.endTime : Math.ceil(currentTime * 1000) / 1000 + RWA.MIN_START_OFFSET_SEC;
 -      RWA.endTime = startTime + buffer.duration;
 -      bufferSource.start(startTime + RWA.extraLatencySec);
++      if (RWA.ring) {
++         /* Worklet path: copy into the ring. Never more than the ring holds
++          * (the oldest unread audio would be overwritten). */
++         var room = RWA.ringFrames - RWebAudioRingHeld();
++         if (num_frames > room) num_frames = room;
++         var ring = RWA.ring, n = RWA.ringFrames, w = Atomics.load(RWA.ringCtl, 0);
++         var l = left >>> 2, r = right >>> 2, heap = HEAPF32;
++         for (var i = 0; i < num_frames; i++) {
++            var k = ((w + i) & (n - 1)) * 2;
++            ring[k] = heap[l + i];
++            ring[k + 1] = heap[r + i];
++         }
++         Atomics.store(RWA.ringCtl, 0, (w + num_frames) | 0);
++         return num_frames;
++      }
++
 +      /* An exception here would end the main loop (the game freezes with
 +       * its sound cut): drop audio that can't be queued instead, and say so
 +       * once. */
@@ -77,6 +200,30 @@ index d97bfead0b..81ea50e606 100644
  
        return num_frames;
     },
+@@ -90,6 +195,8 @@ var LibraryRWebAudio = {
+    RWebAudioFree__deps: ["$RWebAudioStateChangeCB"],
+    RWebAudioFree: function() {
+       RWA.context.removeEventListener("statechange", RWebAudioStateChangeCB);
++      if (RWA.worklet) { try { RWA.worklet.disconnect(); } catch (e) {} }
++      RWA.ring = RWA.ringCtl = RWA.worklet = null;
+       RWA.context.close();
+       RWA.contextRunning = false;
+    },
+@@ -98,8 +205,13 @@ var LibraryRWebAudio = {
+       return RWA.virtualBufferFrames;
+    },
+ 
+-   RWebAudioWriteAvailFrames__deps: ["$RWebAudioGetCurrentTime"],
++   RWebAudioWriteAvailFrames__deps: ["$RWebAudioGetCurrentTime", "$RWebAudioRingFill"],
+    RWebAudioWriteAvailFrames: function() {
++      if (RWA.ring) {
++         /* Exact: the latency target minus what's queued and unplayed. */
++         var free = RWA.virtualBufferFrames - RWebAudioRingFill();
++         return free <= 0 ? 0 : free;
++      }
+       var avail = Math.round(((RWA.latency / 1000) - RWA.endTime + RWebAudioGetCurrentTime()) * RWA.context.sampleRate);
+       if (avail <= 0) return 0;
+       if (avail >= RWA.virtualBufferFrames) return RWA.virtualBufferFrames;
 diff --git a/emulatorjs/build-emulatorjs.sh b/emulatorjs/build-emulatorjs.sh
 index 3c05ecf138..f0cacecc21 100755
 --- a/emulatorjs/build-emulatorjs.sh

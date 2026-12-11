@@ -1524,3 +1524,44 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   GBA screen reader and state saving had the same pointer bug: fixed there.)
 - Post-processing option dolphin_post_shader (disabled / FXAA, live): plumbed;
   on the WebGPU present path it doesn't show yet (investigating).
+
+## Audio: AudioWorklet ring with WSOLA stretch (2026-12-10)
+
+- **What clicked before:** RetroArch's RWebAudio turned every 10 ms of audio
+  into its own AudioBufferSource scheduled back to back. An underrun cut the
+  wave mid-cycle (click) and restarted it mid-cycle (click); start times
+  rounded to samples could leave one-sample gaps/overlaps at seams; and every
+  chunk allocated a buffer and a source on the main thread.
+- **Now** (`emscripten/library_rwebaudio.js` in retroarch-emulatorjs.patch):
+  when the page is cross-origin isolated (the threaded cores are), the driver
+  copies samples into a SharedArrayBuffer ring and an AudioWorklet plays it on
+  the audio thread. Control words: [0] written, [1] released (the worklet keeps
+  ~16 ms of played input for its splice search), [2] underruns, [3] speed ×1000,
+  [4] consumed. RetroArch's write-avail (rate control and audio sync) is the
+  latency target minus the exact unplayed amount, so pacing is as before and
+  nothing extra is pushed (the earlier stretch's stall can't happen).
+- **WSOLA:** 20 ms Hann grains at a 10 ms output hop. With ≥ 3/4 of the
+  latency target queued (48 of 64 ms) grains are taken back to back: exact
+  passthrough (white-noise test: max error 6e-8 at a fixed 82 ms delay). Below
+  that the input hop shrinks linearly to half at 30 ms queued and each grain
+  is placed (±6 ms search, coarse then fine correlation) where it continues
+  the last one, so audio slows at its own pitch. Fill is smoothed (50 ms
+  falling, 200 ms rising); speed 1 is kept until 6 ms below the threshold.
+- **Underruns:** with < 1 grain queued the last grain's falling half-window
+  finishes and silence follows; restart after 30 ms queued with a rising
+  half-window. No step larger than the signal's own (440 Hz test).
+- Simulated emulator speeds (440 Hz, 64 ms latency, 8 s): 120/100/90/75%:
+  0 underruns, pitch 440 Hz, speed follows (0.9 → ~0.9, 0.75 → ~0.73);
+  60%: 5 underruns in the first 2 s, none after; 50% and below: soft gating
+  (half speed is the floor).
+- Browser (menu.dff, SwiftShader, emulator at ~40%): worklet active, speed
+  0.5-0.8, fps 24.9 vs 23.4 with the old path (no cost).
+- `window.EJS_audioWorklet = false` before launch keeps the old path;
+  `EJS_emulator.Module.rwebaudioStats()` shows path, fill, underruns, speed.
+- Also: core options only count as updated when their value changed
+  (Options.cpp); before, any change re-ran every live update and an EFB-scale
+  "change" reinitialised RetroArch's video and audio.
+- FXAA (`dolphin_post_shader`): the post-processing pass does run it on
+  WebGPU (found, compiles, final pipeline every frame). The earlier "no
+  change" came from headless screenshots of a WebGPU canvas being black; not
+  yet checked by eye.

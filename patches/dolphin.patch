@@ -7177,7 +7177,7 @@ index 159e6a622e..d86c005ebc 100644
    Input.cpp
    Log.cpp
 diff --git a/Source/Core/DolphinLibretro/Common/Options.cpp b/Source/Core/DolphinLibretro/Common/Options.cpp
-index c462af679d..ed7688c41d 100644
+index c462af679d..055ae9dba1 100644
 --- a/Source/Core/DolphinLibretro/Common/Options.cpp
 +++ b/Source/Core/DolphinLibretro/Common/Options.cpp
 @@ -757,6 +757,21 @@ static struct retro_core_option_v2_definition option_defs[] = {
@@ -7248,6 +7248,22 @@ index c462af679d..ed7688c41d 100644
    },
    {
      Libretro::Options::wiimote::HOTKEY_SIDEWAYS_TOGGLE,
+@@ -2288,8 +2321,14 @@ void CheckForUpdatedVariables()
+         entry.has_bool = true;
+       }
+ 
++      // Only options whose value changed count as updated: RetroArch reports
++      // "something changed", and marking every option made each change re-run
++      // all the live updates (an EFB scale "change" reinitialises RetroArch's
++      // video and audio drivers, which on WebGPU froze the picture).
++      auto old = optionCache.find(key);
++      if (old == optionCache.end() || old->second.raw != entry.raw)
++        dirty = true;
+       optionCache[key] = std::move(entry);
+-      dirty = true;
+     }
+   }
+ }
 diff --git a/Source/Core/DolphinLibretro/Common/Options.h b/Source/Core/DolphinLibretro/Common/Options.h
 index 8793e14232..c05923db97 100644
 --- a/Source/Core/DolphinLibretro/Common/Options.h
