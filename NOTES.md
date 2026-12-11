@@ -1468,3 +1468,13 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   passes over cube and wordmark with the two-note chime, and the program
   starts 40 frames later. Mode 4, redrawn per frame, only changed halfwords
   written. joyboot test: PASS.
+- Four Swords' movies, second trace (20261210T161439, with the locked-cache
+  fix): the slow helpers fell from ~165 to ~45 ms per second of video; what
+  was left of them was dcbz (Interpreter -> ClearDCacheLine -> eight
+  WriteToHardware calls per line). The JIT now zeroes the line inline (four
+  8-byte stores) when it's RAM or the locked cache; HID0.DCE off, low MEM1
+  (the low-dcbz hack), page tables etc. still go to the Interpreter.
+  lcbench now zeroes lines in RAM and the locked cache too: checksum
+  9a27 a76b with and without the JIT; dcbz gone from the JIT's fallback
+  counts. The rest of the video time (~85%) is the decoder's own compiled
+  code (blocks around 0x8042b000), i.e. raw JIT speed.

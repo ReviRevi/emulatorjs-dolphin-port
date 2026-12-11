@@ -22,7 +22,20 @@ static float src[16];
 static u8 out[SLOTS * 36];
 static u32 seed = 4242;
 static u32 rnd(void) { seed = seed * 1103515245u + 12345u; return seed; }
+static u32 ram[1024] __attribute__((aligned(32)));
+// dcbz: fill, zero some lines (RAM and locked cache), checksum what's left.
+static u32 zero_lines(u32 a) {
+  for (u32 i = 0; i < 1024; i++) ram[i] = a ^ (i * 2654435761u);
+  for (u32 i = 0; i < 64; i++) *(volatile u32*)(0xE0002000 + i * 4) = a + i;
+  for (u32 l = (a >> 3) & 7; l < 128; l += 5) { u32* p = ram + l * 8; __asm__ volatile("dcbz 0, %0" :: "r"(p) : "memory"); }
+  __asm__ volatile("dcbz 0, %0" :: "r"(0xE0002020) : "memory");
+  __asm__ volatile("dcbz 0, %0" :: "r"(0xE0002047) : "memory");  /* unaligned: its line */
+  for (u32 i = 0; i < 1024; i++) a = (a ^ ram[i]) * 16777619u;
+  for (u32 i = 0; i < 64; i++) a = (a ^ *(volatile u32*)(0xE0002000 + i * 4)) * 16777619u;
+  return a;
+}
 static u32 pass(u32 a) {
+  a = zero_lines(a);
   for (u32 i = 0; i < 16; i++) src[i] = (float)(s32)(rnd() >> 16) / 64.0f - 256.0f;
   lc_kernel(src, (volatile u8*)0xE0000000, out, SLOTS);
   for (u32 i = 0; i < sizeof(out); i += 4) a = (a ^ *(u32*)(out + i)) * 16777619u;

@@ -2295,10 +2295,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..ef1ac0985b
+index 0000000000..1ed0403424
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,3997 @@
+@@ -0,0 +1,4039 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4924,6 +4924,48 @@ index 0000000000..ef1ac0985b
 +  case 375: return mem(ea_xu, 2, true, false, true);   // lhaux
 +  case 407: return mem(ea_x, 2, false, true, false);   // sthx
 +  case 439: return mem(ea_xu, 2, false, true, true);   // sthux
++  case 1014:  // dcbz
++  {
++    // Zero the 32-byte line, like MMU::ClearDCacheLine, when it's plain RAM
++    // or the locked cache (video decoders clear their buffers with it): four
++    // 8-byte stores instead of the Interpreter and eight WriteToHardware
++    // calls. HID0.DCE off (an alignment exception), low MEM1 (the
++    // low-dcbz hack), page tables and everything else: the Interpreter.
++    c.Block();  // $done
++    c.Block();  // $slow
++    // (rA and rB are loaded before the first branch to $slow, as in mem().)
++    ea_x();
++    c.I32ConstU(~31u);
++    c.I32And();
++    c.LocalSet(Local::L_EA);
++    const u32 loaded0 = e.loaded, dirty0 = e.dirty;
++    e.PushSPR(SPR_HID0);
++    c.I32ConstU(1u << 14);  // DCE
++    c.I32And();
++    c.I32Eqz();
++    c.BrIf(0);
++    c.LocalGet(Local::L_EA);
++    c.I32ConstU(0x80000000);
++    c.I32Sub();
++    c.I32ConstU(0x8000);
++    c.I32LtU();
++    c.BrIf(0);
++    e.Translate(32, true, 0);
++    for (u32 k = 0; k < 4; k++)
++    {
++      c.LocalGet(Local::L_HOST);
++      c.I64Const(0);
++      c.I64Store(8 * k);
++    }
++    c.Br(1);
++    c.End();  // $slow
++    e.loaded = loaded0;
++    e.dirty = dirty0;
++    e.Flush(true);
++    fallback();
++    c.End();  // $done
++    return true;
++  }
 +  case 24:  // slw
 +  case 536: // srw
 +    return binop(ra, [&] {
