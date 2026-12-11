@@ -2183,7 +2183,14 @@ class EmulatorJS {
         }
 
         let audioTrack = null;
-        if (this.Module.AL && this.Module.AL.currentCtx && this.Module.AL.currentCtx.audioCtx) {
+        const rwa = this.Module.rwebaudioOutput;
+        if (rwa && rwa.context && rwa.node) {
+            // RWebAudio cores (Dolphin): one output node to tap.
+            const destination = rwa.context.createMediaStreamDestination();
+            rwa.node.connect(destination);
+            const audioTracks = destination.stream.getAudioTracks();
+            if (audioTracks.length !== 0) audioTrack = audioTracks[0];
+        } else if (this.Module.AL && this.Module.AL.currentCtx && this.Module.AL.currentCtx.audioCtx) {
             const alContext = this.Module.AL.currentCtx;
             const audioContext = alContext.audioCtx;
 

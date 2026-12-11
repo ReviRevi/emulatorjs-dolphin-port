@@ -30,10 +30,10 @@ index 73ff846452..77085ee90c 100644
        } else if (!state && RPE.sentinelPromise) {
           try {
 diff --git a/emscripten/library_rwebaudio.js b/emscripten/library_rwebaudio.js
-index d97bfead0b..559683d3b6 100644
+index d97bfead0b..88df2ff025 100644
 --- a/emscripten/library_rwebaudio.js
 +++ b/emscripten/library_rwebaudio.js
-@@ -15,7 +15,81 @@ var LibraryRWebAudio = {
+@@ -15,7 +15,85 @@ var LibraryRWebAudio = {
        latency: 0,
        virtualBufferFrames: 0,
        currentTimeDiff: 0,
@@ -44,7 +44,11 @@ index d97bfead0b..559683d3b6 100644
 +      ring: null,      /* Float32Array, interleaved stereo */
 +      ringCtl: null,   /* Int32Array: [0] written, [1] released, [2] underruns, [3] speed x1000, [4] consumed */
 +      ringFrames: 0,
-+      worklet: null
++      worklet: null,
++      /* Everything this driver plays goes through this gain node, published
++       * as Module.rwebaudioOutput so the page can tap the game's sound
++       * (EmulatorJS netplay sends it to guests; screen recording). */
++      out: null
 +   },
 +
 +   /* The worklet (rwaWorklet below, kept as a string so the build leaves it
@@ -94,7 +98,7 @@ index d97bfead0b..559683d3b6 100644
 +               prebuf: Math.round(rate * 0.03)       /* restart cushion after an underrun */
 +            }
 +         });
-+         node.connect(ctx.destination);
++         node.connect(RWA.out);
 +         RWA.ring = new Float32Array(ringBuf);
 +         RWA.ringCtl = new Int32Array(ctlBuf);
 +         RWA.ringFrames = frames;
@@ -116,7 +120,7 @@ index d97bfead0b..559683d3b6 100644
     },
  
     /* AudioContext.currentTime can be inaccurate: https://bugzilla.mozilla.org/show_bug.cgi?id=901247 */
-@@ -32,7 +106,7 @@ var LibraryRWebAudio = {
+@@ -32,7 +110,7 @@ var LibraryRWebAudio = {
        return RWA.contextRunning;
     },
  
@@ -125,7 +129,13 @@ index d97bfead0b..559683d3b6 100644
     RWebAudioInit: function(latency) {
        var ac = window.AudioContext || window.webkitAudioContext;
        if (!ac) return 0;
-@@ -46,6 +120,8 @@ var LibraryRWebAudio = {
+@@ -43,9 +121,14 @@ var LibraryRWebAudio = {
+       RWA.endTime = 0;
+       RWA.latency = latency;
+       RWA.virtualBufferFrames = Math.round(RWA.latency * RWA.context.sampleRate / 1000);
++      RWA.out = RWA.context.createGain();
++      RWA.out.connect(RWA.context.destination);
++      Module["rwebaudioOutput"] = { context: RWA.context, node: RWA.out };
        RWA.context.addEventListener("statechange", RWebAudioStateChangeCB);
        RWebAudioStateChangeCB();
        RWA.extraLatencySec = (_platform_emscripten_get_browser() == RWA.PLATFORM_EMSCRIPTEN_BROWSER_CHROMIUM) ? RWA.EXTRA_LATENCY_SEC_CHROME : RWA.EXTRA_LATENCY_SEC_NONCHROME;
@@ -134,7 +144,7 @@ index d97bfead0b..559683d3b6 100644
  
        return 1;
     },
-@@ -54,23 +130,52 @@ var LibraryRWebAudio = {
+@@ -54,23 +137,52 @@ var LibraryRWebAudio = {
        return RWA.context.sampleRate;
     },
  
@@ -183,7 +193,7 @@ index d97bfead0b..559683d3b6 100644
 +         buffer.getChannelData(1).set(HEAPF32.subarray(right >>> 2, (right >>> 2) + num_frames));
 +         var bufferSource = RWA.context.createBufferSource();
 +         bufferSource.buffer = buffer;
-+         bufferSource.connect(RWA.context.destination);
++         bufferSource.connect(RWA.out);
 +
 +         var currentTime = RWebAudioGetCurrentTime();
 +         /* when empty, start rounded up to nearest 1 ms, add MIN_START_OFFSET_SEC */
@@ -200,16 +210,18 @@ index d97bfead0b..559683d3b6 100644
  
        return num_frames;
     },
-@@ -90,6 +195,8 @@ var LibraryRWebAudio = {
+@@ -90,6 +202,10 @@ var LibraryRWebAudio = {
     RWebAudioFree__deps: ["$RWebAudioStateChangeCB"],
     RWebAudioFree: function() {
        RWA.context.removeEventListener("statechange", RWebAudioStateChangeCB);
 +      if (RWA.worklet) { try { RWA.worklet.disconnect(); } catch (e) {} }
 +      RWA.ring = RWA.ringCtl = RWA.worklet = null;
++      RWA.out = null;
++      Module["rwebaudioOutput"] = null;
        RWA.context.close();
        RWA.contextRunning = false;
     },
-@@ -98,8 +205,13 @@ var LibraryRWebAudio = {
+@@ -98,8 +214,13 @@ var LibraryRWebAudio = {
        return RWA.virtualBufferFrames;
     },
  

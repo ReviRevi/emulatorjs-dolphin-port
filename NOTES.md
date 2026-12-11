@@ -1565,3 +1565,16 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   WebGPU (found, compiles, final pipeline every frame). The earlier "no
   change" came from headless screenshots of a WebGPU canvas being black; not
   yet checked by eye.
+
+## Netplay and screen recording get the GameCube's sound (2026-12-10)
+
+- EmulatorJS's netplay host capture (and its screen recorder) only knew
+  OpenAL cores (`Module.AL.currentCtx`) and a `gameManager.audioNode` nothing
+  sets, so RWebAudio cores (Dolphin) were never captured: "[NETPLAY HOST] No
+  audio context found for capture", guests had no GameCube sound. Not new
+  with the AudioWorklet ring; the old buffer sources weren't tapped either.
+- RWebAudio now sends everything through one GainNode, published as
+  `Module.rwebaudioOutput = { context, node }`; netplay.js
+  (`_captureHostAudio`) and emulator.js (`collectScreenRecordingMediaTracks`)
+  check it first. Browser check (menu.dff): capture connects, 1 audio track,
+  recorder stream has audio.

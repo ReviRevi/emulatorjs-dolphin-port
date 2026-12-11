@@ -477,9 +477,16 @@ export class Netplay {
     _captureHostAudio() {
         try {
             let audioCtx = null;
+            // Cores on RetroArch's RWebAudio driver (Dolphin) publish their
+            // output node; OpenAL cores are found below.
+            const rwa = this.emu.Module && this.emu.Module.rwebaudioOutput;
+            if (rwa && rwa.context && rwa.node) {
+                audioCtx = rwa.context;
+                if (audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+            }
 
             // Method 1: EmulatorJS OpenAL audio context
-            if (this.emu.Module && this.emu.Module.AL && this.emu.Module.AL.currentCtx) {
+            if (!audioCtx && this.emu.Module && this.emu.Module.AL && this.emu.Module.AL.currentCtx) {
                 const alCtx = this.emu.Module.AL.currentCtx;
                 if (alCtx.audioCtx) {
                     audioCtx = alCtx.audioCtx;
@@ -512,8 +519,18 @@ export class Netplay {
 
             let connected = false;
 
+            if (rwa && rwa.node && rwa.context === audioCtx) {
+                try {
+                    rwa.node.connect(boostGain);
+                    connected = true;
+                    this._dlog("[NETPLAY HOST] Connected RWebAudio output -> boostGain -> capture dest (boost:", this._audioBoostFactor + "x)");
+                } catch (e) {
+                    console.warn("[NETPLAY HOST] Failed to connect RWebAudio output:", e);
+                }
+            }
+
             // Method 1: Connect gameManager's audioNode
-            if (this.emu.gameManager && this.emu.gameManager.audioNode) {
+            if (!connected && this.emu.gameManager && this.emu.gameManager.audioNode) {
                 try {
                     this.emu.gameManager.audioNode.connect(boostGain);
                     connected = true;
