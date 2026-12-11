@@ -34,8 +34,33 @@ static u32 zero_lines(u32 a) {
   for (u32 i = 0; i < 64; i++) a = (a ^ *(volatile u32*)(0xE0002000 + i * 4)) * 16777619u;
   return a;
 }
+// dcbz_l (locked cache), and code patched in RAM then flushed with dcbst,
+// dcbf or dcbi (Dolphin drops compiled code on those lines), with sync,
+// eieio, dcbt, dcbtst around: the new code must run each time.
+static u32 code[8] __attribute__((aligned(32)));
+static u32 stale = 0;  /* times old code ran after a flush (row 410; must stay 0) */
+typedef u32 (*fn)(void);
+static u32 cache_ops(u32 a) {
+  for (u32 i = 0; i < 16; i++) *(volatile u32*)(0xE0003000 + i * 4) = a * (i + 3);
+  __asm__ volatile("mr 9, %0\n .long 0x10004FEC" :: "r"(0xE0003000 + ((a >> 9) & 32)) : "r9", "memory");  /* dcbz_l 0, r9 */
+  for (u32 i = 0; i < 16; i++) a = (a ^ *(volatile u32*)(0xE0003000 + i * 4)) * 16777619u;
+  const u32 k = a & 0x7fff;
+  code[0] = 0x38600000 | k;  /* li r3, k */
+  code[1] = 0x4e800020;      /* blr */
+  __asm__ volatile("dcbst 0, %0\n sync\n eieio\n dcbt 0, %0\n dcbtst 0, %0" :: "r"(code) : "memory");
+  u32 r = ((fn)code)();
+  code[0] = 0x38600000 | ((k + 1) & 0x7fff);
+  __asm__ volatile("dcbf 0, %0\n sync" :: "r"(code) : "memory");
+  r = r * 31 + ((fn)code)();
+  code[0] = 0x38600000 | ((k + 7) & 0x7fff);
+  __asm__ volatile("dcbi 0, %0\n sync" :: "r"(code) : "memory");
+  r = r * 31 + ((fn)code)();
+  if (r != (k * 31 + ((k + 1) & 0x7fff)) * 31 + ((k + 7) & 0x7fff)) stale++;
+  return (a ^ r) * 16777619u;
+}
 static u32 pass(u32 a) {
   a = zero_lines(a);
+  a = cache_ops(a);
   for (u32 i = 0; i < 16; i++) src[i] = (float)(s32)(rnd() >> 16) / 64.0f - 256.0f;
   lc_kernel(src, (volatile u8*)0xE0000000, out, SLOTS);
   for (u32 i = 0; i < sizeof(out); i += 4) a = (a ^ *(u32*)(out + i)) * 16777619u;
@@ -51,6 +76,9 @@ void main_c(void) {
   // onto itself, as games do; GQR0 float, GQR1/2 u8 scale 2, GQR3/4 s16 scale 5.
   __asm__ volatile(
       "lis 3, 0xF000\n mtspr 920, 3\n"
+      // instruction cache off (HID0.ICE): fetches read memory, so only the
+      // dropping of compiled code decides whether patched code runs
+      "mfspr 3, 1008\n rlwinm 3, 3, 0, 17, 15\n mtspr 1008, 3\n isync\n"
       "lis 3, 0xE000\n ori 3, 3, 2\n mtspr 542, 3\n mtspr 543, 3\n isync\n"
       "li 3, 0\n mtspr 912, 3\n"
       "li 3, 0x0204\n mtspr 913, 3\n lis 3, 0x0204\n mtspr 914, 3\n"
@@ -58,5 +86,5 @@ void main_c(void) {
   u32 a = 2166136261u;
   for (u32 i = 0; i < 40; i++) a = pass(a);
   bits(300, a & 0xffff); bits(330, a >> 16);
-  for (u32 it = 0;; it++) { a = pass(a); bits(380, it); }
+  for (u32 it = 0;; it++) { a = pass(a); bits(380, it); bits(410, stale); }
 }

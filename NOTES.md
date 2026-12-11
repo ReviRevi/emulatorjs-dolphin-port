@@ -1478,3 +1478,20 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   9a27 a76b with and without the JIT; dcbz gone from the JIT's fallback
   counts. The rest of the video time (~85%) is the decoder's own compiled
   code (blocks around 0x8042b000), i.e. raw JIT speed.
+- WebAssembly JIT, cache-control instructions (the user: "be thorough"):
+  dcbz_l like dcbz (plus the HID2.LCE check); dcbf/dcbst/dcbi without data
+  cache emulation call JitInterface::InvalidateICacheLine directly (dcbi in
+  user mode and dcache emulation: Interpreter); dcbt/dcbtst/sync/eieio are
+  no-ops, as in the Interpreter, instead of a fallback each. (ps_res and
+  ps_rsqrte were already compiled; the comment saying otherwise was stale.)
+  lcbench now also does dcbz_l and patches code in RAM flushed with
+  dcbst/dcbf/dcbi, with the instruction cache off so only the dropping of
+  compiled code decides (row 410 counts stale runs: 0). Checksum bf7d c32a
+  with and without the JIT; the other checksums unchanged.
+- Video settings groundwork: dolphin_anti_aliasing and dolphin_max_anisotropy
+  now apply while a game runs; dolphin_video_info (most MSAA samples: 1 on
+  WebGL 2, which lacks multisample textures; EFB scale; WebGPU or not) and
+  dolphin_dynamic_clock_hold (keeps the clock still while measuring).
+  Fixed: a live EFB scale change only went into g_Config, so the next config
+  change (VideoConfig::Refresh) put the old scale back; it's in the config
+  too now.

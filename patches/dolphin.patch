@@ -2295,10 +2295,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..1ed0403424
+index 0000000000..73e03d4578
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,4039 @@
+@@ -0,0 +1,4117 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2346,6 +2346,7 @@ index 0000000000..1ed0403424
 +#include "Core/HW/Memmap.h"
 +#include "Core/PowerPC/ConditionRegister.h"
 +#include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/JitInterface.h"
 +#include "Core/PowerPC/MMU.h"
 +#include "Core/System.h"
 +#include "Core/Debugger/BranchWatch.h"
@@ -3444,6 +3445,12 @@ index 0000000000..1ed0403424
 +}
 +
 +// Common::ApproximateReciprocal(SquareRoot): table-based, called like WasmJitFma.
++// dcbf/dcbst/dcbi (no data cache emulation): what the Interpreter does.
++static void WasmJitInvalidateLine(u32 address)
++{
++  Core::System::GetInstance().GetJitInterface().InvalidateICacheLine(address);
++}
++
 +static double WasmJitRecip(double b, double, double)
 +{
 +  return Common::ApproximateReciprocal(b);
@@ -4579,6 +4586,119 @@ index 0000000000..1ed0403424
 +    }
 +  }
 +
++  // ---- cache-control instructions (Interpreter_LoadStore.cpp,
++  // Interpreter_SystemRegisters.cpp) ----
++  // dcbz / dcbz_l: zero the 32-byte line, like MMU::ClearDCacheLine, when
++  // it's plain RAM or the locked cache (video decoders clear their buffers
++  // with it): four 8-byte stores instead of the Interpreter and eight
++  // WriteToHardware calls. HID2.LCE off (dcbz_l: illegal), HID0.DCE off (an
++  // alignment exception), low MEM1 (the low-dcbz hack), page tables and
++  // everything else: the Interpreter.
++  auto zero_line = [&](bool locked) {
++    c.Block();  // $done
++    c.Block();  // $slow
++    // (rA and rB are loaded before the first branch to $slow, as in mem().)
++    e.PushRAOrZero(ra);
++    e.PushGPR(rb);
++    c.I32Add();
++    c.I32ConstU(~31u);
++    c.I32And();
++    c.LocalSet(Local::L_EA);
++    const u32 loaded0 = e.loaded, dirty0 = e.dirty;
++    if (locked)
++    {
++      e.PushSPR(SPR_HID2);
++      c.I32ConstU(0x10000000);  // LCE
++      c.I32And();
++      c.I32Eqz();
++      c.BrIf(0);
++    }
++    e.PushSPR(SPR_HID0);
++    c.I32ConstU(1u << 14);  // DCE
++    c.I32And();
++    c.I32Eqz();
++    c.BrIf(0);
++    if (!locked)
++    {
++      c.LocalGet(Local::L_EA);
++      c.I32ConstU(0x80000000);
++      c.I32Sub();
++      c.I32ConstU(0x8000);
++      c.I32LtU();
++      c.BrIf(0);
++    }
++    e.Translate(32, true, 0);
++    for (u32 k = 0; k < 4; k++)
++    {
++      c.LocalGet(Local::L_HOST);
++      c.I64Const(0);
++      c.I64Store(8 * k);
++    }
++    c.Br(1);
++    c.End();  // $slow
++    e.loaded = loaded0;
++    e.dirty = dirty0;
++    e.Flush(true);
++    fallback();
++    c.End();  // $done
++    return true;
++  };
++  // dcbf / dcbst / dcbi without data cache emulation: only drop compiled
++  // code on the line (JitInterface::InvalidateICacheLine), called directly
++  // instead of through the Interpreter. dcbi in user mode (a program
++  // exception) and data cache emulation: the Interpreter.
++  auto flush_line = [&](bool privileged) {
++    c.Block();  // $done
++    c.Block();  // $slow
++    e.PushRAOrZero(ra);
++    e.PushGPR(rb);
++    c.I32Add();
++    c.LocalSet(Local::L_EA);
++    const u32 loaded0 = e.loaded, dirty0 = e.dirty;
++    c.I32ConstU(e.m.ppc);
++    c.I32Load8U(e.m.dcache);
++    c.BrIf(0);
++    if (privileged)
++    {
++      c.I32ConstU(e.m.ppc);
++      c.I32Load(e.m.msr);
++      c.I32ConstU(1u << 14);  // MSR.PR
++      c.I32And();
++      c.BrIf(0);
++    }
++    c.LocalGet(Local::L_EA);
++    c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitInvalidateLine)));
++    c.CallIndirect(WasmJit::TYPE_V_I);
++    c.Br(1);
++    c.End();  // $slow
++    e.loaded = loaded0;
++    e.dirty = dirty0;
++    e.Flush(true);
++    fallback();
++    c.End();  // $done
++    return true;
++  };
++  if (inst.OPCD == 4 && inst.SUBOP10 == 1014)
++    return zero_line(true);  // dcbz_l
++  if (inst.OPCD == 31)
++  {
++    switch (inst.SUBOP10)
++    {
++    case 1014: return zero_line(false);  // dcbz
++    case 86: return flush_line(false);   // dcbf
++    case 54: return flush_line(false);   // dcbst
++    case 470: return flush_line(true);   // dcbi
++    // No-ops in the Interpreter too (there's no cache or reordering to model).
++    case 278:  // dcbt
++    case 246:  // dcbtst
++    case 598:  // sync
++    case 854:  // eieio
++      return true;
++    default:
++      break;
++    }
++  }
++
 +  if (inst.OPCD == 4 || inst.OPCD == 59 || inst.OPCD == 63 || (inst.OPCD >= 48 && inst.OPCD <= 61) ||
 +      (inst.OPCD == 31 && ((inst.SUBOP10 >= 535 && inst.SUBOP10 <= 759) || inst.SUBOP10 == 983)))
 +  {
@@ -4924,48 +5044,6 @@ index 0000000000..1ed0403424
 +  case 375: return mem(ea_xu, 2, true, false, true);   // lhaux
 +  case 407: return mem(ea_x, 2, false, true, false);   // sthx
 +  case 439: return mem(ea_xu, 2, false, true, true);   // sthux
-+  case 1014:  // dcbz
-+  {
-+    // Zero the 32-byte line, like MMU::ClearDCacheLine, when it's plain RAM
-+    // or the locked cache (video decoders clear their buffers with it): four
-+    // 8-byte stores instead of the Interpreter and eight WriteToHardware
-+    // calls. HID0.DCE off (an alignment exception), low MEM1 (the
-+    // low-dcbz hack), page tables and everything else: the Interpreter.
-+    c.Block();  // $done
-+    c.Block();  // $slow
-+    // (rA and rB are loaded before the first branch to $slow, as in mem().)
-+    ea_x();
-+    c.I32ConstU(~31u);
-+    c.I32And();
-+    c.LocalSet(Local::L_EA);
-+    const u32 loaded0 = e.loaded, dirty0 = e.dirty;
-+    e.PushSPR(SPR_HID0);
-+    c.I32ConstU(1u << 14);  // DCE
-+    c.I32And();
-+    c.I32Eqz();
-+    c.BrIf(0);
-+    c.LocalGet(Local::L_EA);
-+    c.I32ConstU(0x80000000);
-+    c.I32Sub();
-+    c.I32ConstU(0x8000);
-+    c.I32LtU();
-+    c.BrIf(0);
-+    e.Translate(32, true, 0);
-+    for (u32 k = 0; k < 4; k++)
-+    {
-+      c.LocalGet(Local::L_HOST);
-+      c.I64Const(0);
-+      c.I64Store(8 * k);
-+    }
-+    c.Br(1);
-+    c.End();  // $slow
-+    e.loaded = loaded0;
-+    e.dirty = dirty0;
-+    e.Flush(true);
-+    fallback();
-+    c.End();  // $done
-+    return true;
-+  }
 +  case 24:  // slw
 +  case 536: // srw
 +    return binop(ra, [&] {
@@ -7647,7 +7725,7 @@ index ec40f3c8ba..32ef69c744 100644
  bool UsesVRMotion(unsigned port);
  // Accelerometer in m/s^2 and gyroscope in rad/s about the remote's axes (+X left, +Y back,
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..5701d0171f 100644
+index 97ba667a1e..8bd9c0255c 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,13 @@
@@ -7687,7 +7765,7 @@ index 97ba667a1e..5701d0171f 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +259,399 @@ void retro_reset(void)
+@@ -242,8 +259,429 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -7744,6 +7822,7 @@ index 97ba667a1e..5701d0171f 100644
 +static int s_failures = 0;            // step downs in a row that didn't help
 +static double s_last_window = 0;      // the last decision's frame time (ms)
 +static int s_changes = 0;
++static bool s_hold = false;       // the arcade's video settings test: keep the clock still
 +
 +static bool Enabled()
 +{
@@ -7807,6 +7886,8 @@ index 97ba667a1e..5701d0171f 100644
 +{
 +  const double t = WindowTime();
 +  s_last_window = t;
++  if (s_hold)
++    return;  // measuring, not deciding
 +  static const int log = WebGLDebugFlag("DOLPHIN_DYNAMIC_CLOCK_LOG", 0);
 +  if (log >= 2)
 +    printf("[dolphin] CPU clock %d%%: frames %.1f ms of %.1f\n", s_percent, t, target_ms);
@@ -7943,6 +8024,33 @@ index 97ba667a1e..5701d0171f 100644
 +  case 1: return DynamicClock::Enabled() ? 1 : 0;
 +  case 2: return DynamicClock::s_changes;
 +  case 3: return DynamicClock::s_pending;
++  }
++  return -1;
++}
++
++// The arcade's video settings test: 1 holds the dynamic clock where it is
++// (so frame times compare across settings), 0 lets it decide again.
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_dynamic_clock_hold(int hold)
++{
++  DynamicClock::s_hold = hold != 0;
++}
++
++// What the graphics backend can do, for the arcade's video settings test:
++// 0 the most MSAA samples it supports (1: none), 1 the internal resolution
++// now (EFB scale), 2 whether it's WebGPU.
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_video_info(int what)
++{
++  switch (what)
++  {
++  case 0:
++  {
++    int most = 1;
++    for (const u32 m : g_backend_info.AAModes)
++      most = std::max(most, static_cast<int>(m));
++    return most;
++  }
++  case 1: return g_Config.iEFBScale;
++  case 2: return Config::Get(Config::MAIN_GFX_BACKEND) == "WebGPU" ? 1 : 0;
 +  }
 +  return -1;
 +}
@@ -8087,7 +8195,39 @@ index 97ba667a1e..5701d0171f 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -541,43 +949,164 @@ void retro_run(void)
+@@ -371,6 +809,9 @@ void retro_run(void)
+   {
+     g_Config.iEFBScale = Libretro::Options::GetCached<int>(
+       Libretro::Options::gfx_settings::EFB_SCALE);
++    // Into the config too: any later config change reloads g_Config from it
++    // (VideoConfig::Refresh), which would put the old scale back.
++    Config::SetBase(Config::GFX_EFB_SCALE, g_Config.iEFBScale);
+ 
+     unsigned cmd = RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO;
+     if (Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_D3D11 ||
+@@ -492,6 +933,21 @@ void retro_run(void)
+   if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES))
+     Config::SetBase(Config::GFX_HACK_SKIP_DUPLICATE_XFBS, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES, true));
+ 
++  // Anti-aliasing and anisotropic filtering, changed while a game runs (the
++  // arcade's video settings): Dolphin rebuilds its framebuffers and
++  // samplers when it sees the new values (VideoConfig CheckForConfigChanges).
++  if (Libretro::Options::IsUpdated(Libretro::Options::gfx_settings::ANTI_ALIASING))
++  {
++    static constexpr int samples[7] = {1, 2, 4, 8, 2, 4, 8};  // off, MSAA 2/4/8, SSAA 2/4/8
++    const int v = std::clamp(
++        Libretro::Options::GetCached<int>(Libretro::Options::gfx_settings::ANTI_ALIASING, 0), 0, 6);
++    Config::SetBase(Config::GFX_MSAA, samples[v]);
++    Config::SetBase(Config::GFX_SSAA, v >= 4);
++  }
++  if (Libretro::Options::IsUpdated(Libretro::Options::gfx_enhancements::MAX_ANISOTROPY))
++    Config::SetBase(Config::GFX_ENHANCE_MAX_ANISOTROPY,
++                    static_cast<AnisotropicFilteringMode>(Libretro::Options::GetCached<int>(
++                        Libretro::Options::gfx_enhancements::MAX_ANISOTROPY, 0)));
+   if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::EFB_SCALED_COPY))
+     Config::SetBase(Config::GFX_HACK_COPY_EFB_SCALED, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::EFB_SCALED_COPY, true));
+ 
+@@ -541,43 +997,164 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -8161,11 +8301,11 @@ index 97ba667a1e..5701d0171f 100644
 +#ifdef __EMSCRIPTEN__
 +    const bool timed = DynamicClock::BeforeSingleFrame();
 +    const double frame_t0 = emscripten_get_now();
-     system.GetCPU().RunSingleFrame();
++    system.GetCPU().RunSingleFrame();
 +    if (timed)
 +      DynamicClock::Sample(emscripten_get_now() - frame_t0);
 +#else
-+    system.GetCPU().RunSingleFrame();
+     system.GetCPU().RunSingleFrame();
 +#endif
    }
  
@@ -8266,7 +8406,7 @@ index 97ba667a1e..5701d0171f 100644
    return size;
  }
  
-@@ -586,27 +1115,12 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +1163,12 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -8299,7 +8439,7 @@ index 97ba667a1e..5701d0171f 100644
    return true;
  }
  
-@@ -615,27 +1129,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +1177,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
