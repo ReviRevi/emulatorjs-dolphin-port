@@ -95,10 +95,10 @@ index 66a074aa1b..b37cdcc966 100644
 +  target_compile_options(common PRIVATE "SHELL:-include arm_neon.h")
 +endif()
 diff --git a/Source/Core/Common/GL/GLUtil.cpp b/Source/Core/Common/GL/GLUtil.cpp
-index f447d55d3f..f729932da2 100644
+index f447d55d3f..0eb4d27832 100644
 --- a/Source/Core/Common/GL/GLUtil.cpp
 +++ b/Source/Core/Common/GL/GLUtil.cpp
-@@ -115,3 +115,317 @@ void EnablePrimitiveRestart(const GLContext* context)
+@@ -115,3 +115,345 @@ void EnablePrimitiveRestart(const GLContext* context)
    }
  }
  }  // namespace GLUtil
@@ -128,8 +128,36 @@ index f447d55d3f..f729932da2 100644
 +}
 +EM_JS(void, dolphin_trace_line, (const char* line), { console.log("[gltrace] " + UTF8ToString(line >>> 0)); });
 +static unsigned s_trace_event = 0;
++// On demand: globalThis.DOLPHIN_GL_TRACE_FRAMES = n (in the player frame's
++// console) traces the next n frames from then on (picked up at the start of a
++// frame, then reset to 0), e.g. to catch one menu screen.
++static int s_trace_frames = 0;
++EM_JS(int, dolphin_trace_take_frames, (), {
++  var v = globalThis.DOLPHIN_GL_TRACE_FRAMES | 0;
++  if (v > 0) globalThis.DOLPHIN_GL_TRACE_FRAMES = 0;
++  return v;
++});
++void WebGLTraceFrame()
++{
++  if (s_trace_frames > 0)
++  {
++    if (--s_trace_frames == 0)
++      dolphin_trace_line("--- trace end ---");
++    else
++      dolphin_trace_line("--- frame ---");
++    return;
++  }
++  const int n = dolphin_trace_take_frames();
++  if (n > 0)
++  {
++    s_trace_frames = n;
++    dolphin_trace_line("--- trace start ---");
++  }
++}
 +bool WebGLTraceActive()
 +{
++  if (s_trace_frames > 0)
++    return true;
 +  static const int from = WebGLDebugFlag("DOLPHIN_GL_TRACE_FROM", -1);
 +  static const int count = WebGLDebugFlag("DOLPHIN_GL_TRACE_COUNT", 300);
 +  const unsigned n = s_trace_event++;
@@ -417,10 +445,10 @@ index f447d55d3f..f729932da2 100644
 +}
 +#endif
 diff --git a/Source/Core/Common/GL/GLUtil.h b/Source/Core/Common/GL/GLUtil.h
-index a2225ecd6f..1b0da44c8d 100644
+index a2225ecd6f..e0dcc55c96 100644
 --- a/Source/Core/Common/GL/GLUtil.h
 +++ b/Source/Core/Common/GL/GLUtil.h
-@@ -12,6 +12,48 @@ class GLContext;
+@@ -12,6 +12,50 @@ class GLContext;
  // Texture which we use to not disturb the other bindings.
  constexpr GLenum GL_MUTABLE_TEXTURE_INDEX = GL_TEXTURE10;
  
@@ -452,6 +480,8 @@ index a2225ecd6f..1b0da44c8d 100644
 +inline bool g_webgl_clip_distance = false;
 +// GPU trace: console lines for draws [DOLPHIN_GL_TRACE_FROM, +DOLPHIN_GL_TRACE_COUNT).
 +bool WebGLTraceActive();
++// Once per frame (GPU thread): picks up DOLPHIN_GL_TRACE_FRAMES.
++void WebGLTraceFrame();
 +void WebGLTrace(const char* line);
 +inline WebGLStats g_webgl_stats{};
 +// JS-side WebGL call filter (see GLUtil.cpp): `dedup` drops state calls that
@@ -13811,7 +13841,7 @@ index 0000000000..0a5885e9e1
 +  std::unique_ptr<VertexLoaderBase> m_fallback;  // used from any other thread
 +};
 diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
-index 2d5e28b1f2..952af022d9 100644
+index 2d5e28b1f2..6132201744 100644
 --- a/Source/Core/VideoCommon/VertexManagerBase.cpp
 +++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
 @@ -3,6 +3,12 @@
@@ -13827,7 +13857,7 @@ index 2d5e28b1f2..952af022d9 100644
  #include <array>
  #include <cmath>
  #include <memory>
-@@ -438,6 +444,25 @@ void VertexManagerBase::Flush()
+@@ -438,7 +444,35 @@ void VertexManagerBase::Flush()
      return;
  
    m_is_flushed = true;
@@ -13840,20 +13870,30 @@ index 2d5e28b1f2..952af022d9 100644
 +    const std::string line = fmt::format(
 +        "draw prim={} idx={} gen={:08x} z={:08x} blend={:08x} dsta={:08x} pe={:08x} atest={:08x} "
 +        "sc={:08x}-{:08x} tex0={:08x} tev0={:08x} cc0={:08x} ac0={:08x} vp=({:.1f},{:.1f} "
-+        "o={:.1f},{:.1f} zr={:.0f} far={:.0f})",
++        "o={:.1f},{:.1f} zr={:.0f} far={:.0f}) proj={} [{:.4g} {:.4g} {:.4g} {:.4g} {:.4g} {:.4g}] "
++        "efbofs=({},{})",
 +        static_cast<int>(m_current_primitive_type), m_index_generator.GetIndexLen(),
 +        bpmem.genMode.hex, bpmem.zmode.hex, bpmem.blendmode.hex, bpmem.dstalpha.hex,
 +        bpmem.zcontrol.hex, bpmem.alpha_test.hex, bpmem.scissorTL.hex, bpmem.scissorBR.hex,
 +        bpmem.tex.GetUnit(0).texImage0.hex, bpmem.tevorders[0].hex,
 +        bpmem.combiners[0].colorC.hex, bpmem.combiners[0].alphaC.hex, vp.wd, vp.ht, vp.xOrig,
-+        vp.yOrig, vp.zRange, vp.farZ);
++        vp.yOrig, vp.zRange, vp.farZ, static_cast<int>(xfmem.projection.type),
++        xfmem.projection.rawProjection[0], xfmem.projection.rawProjection[1],
++        xfmem.projection.rawProjection[2], xfmem.projection.rawProjection[3],
++        xfmem.projection.rawProjection[4], xfmem.projection.rawProjection[5],
++        bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
 +    WebGLTrace(line.c_str());
 +  }
 +#endif
  
++#ifdef __EMSCRIPTEN__
++  if (m_draw_counter == 0)
++    WebGLTraceFrame();
++#endif
    if (m_draw_counter == 0)
    {
-@@ -911,6 +936,12 @@ void VertexManagerBase::UpdatePipelineObject()
+     // This is more or less the start of the Frame
+@@ -911,6 +945,12 @@ void VertexManagerBase::UpdatePipelineObject()
      // Exclusive ubershader mode, always use ubershaders.
      m_current_pipeline_object =
          g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
@@ -13866,7 +13906,7 @@ index 2d5e28b1f2..952af022d9 100644
    }
    break;
  
-@@ -919,7 +950,7 @@ void VertexManagerBase::UpdatePipelineObject()
+@@ -919,7 +959,7 @@ void VertexManagerBase::UpdatePipelineObject()
    {
      // Can we background compile shaders? If so, get the pipeline asynchronously.
      auto res = g_shader_cache->GetPipelineForUidAsync(m_current_pipeline_config);
@@ -13875,7 +13915,7 @@ index 2d5e28b1f2..952af022d9 100644
      {
        // Specialized shaders are ready, prefer these.
        m_current_pipeline_object = *res;
-@@ -931,6 +962,12 @@ void VertexManagerBase::UpdatePipelineObject()
+@@ -931,6 +971,12 @@ void VertexManagerBase::UpdatePipelineObject()
        // Specialized shaders not ready, use the ubershaders.
        m_current_pipeline_object =
            g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);

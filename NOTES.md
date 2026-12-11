@@ -1495,3 +1495,15 @@ pre-audio-toggle (e082bec), pre-split (bef0130).
   Fixed: a live EFB scale change only went into g_Config, so the next config
   change (VideoConfig::Refresh) put the old scale back; it's in the config
   too now.
+- GPU trace on demand: globalThis.DOLPHIN_GL_TRACE_FRAMES = n (player frame)
+  traces the next n frames from the start of the next one ([gltrace] lines:
+  draws with viewport, projection type and raw values, EFB scissor offset;
+  clears; EFB copies with rects and scale flags), then resets to 0. For the
+  Twilight Princess collection screen's short Link.
+- Measured and dropped: skipping the fast path's RAM range check (loads only,
+  experiment flag never committed) changed judgebench/transbench4k/retbench/
+  fpbench within noise; the check is ~3 cheap, perfectly predicted ops.
+- Twilight Princess (trace 20261210T171622, zeldaret symbols): compiled game
+  time is flat (top function 1.8%, PSMTXConcat 1.4%, memcpy not in the top
+  30): HLE of library functions would buy ~2-3%. CachedInterpreter::Run
+  (block dispatch) ~12% of the CPU thread: the biggest target.
