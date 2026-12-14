@@ -1,0 +1,88 @@
+# Ahead-of-time optimization ("Optimize game performance")
+
+Branch `aot` of gc-core. First target: The Legend of Zelda: Twilight Princess
+(GZ2E01 / GZ2P01 / GZ2J01).
+
+## What it is
+
+The wasm JIT compiles one block at a time (a straight run of PowerPC code, up
+to its first exit). Every exit between blocks flushes the cached registers to
+memory, writes pc/downcount, checks the time slice, looks up the exit cache
+and tail-calls the next block, which loads registers again. Removing only the
+call (direct jumps inside a batch module, 2026-12-08) gained nothing: the
+register traffic and exit bookkeeping are the cost.
+
+This compiles a whole PowerPC function (all its blocks) as one WebAssembly
+function:
+
+- **One function, many blocks.** The function's blocks are sections of one
+  wasm function, entered through a dispatch on pc (`br_table` over the
+  function's address range), so it can be entered at its start and at every
+  return point after a call.
+- **Registers stay in locals.** The GPRs the function uses are loaded once on
+  entry and live in wasm locals across all of its blocks and loops; they are
+  written back only when control leaves the function (calls, returns,
+  indirect jumps, end of the time slice) or before C++ helpers that read
+  them (interpreter fallbacks, callbacks), and reloaded after those.
+- **Internal jumps are plain branches.** An exit whose target is a block of
+  the same function subtracts the block's cycles, and while the slice lasts
+  branches back to the dispatch (`br $top`) with registers untouched.
+  Everything else leaves as the per-block JIT does today (exit cache, block
+  map, dispatcher).
+- **Same semantics as the block JIT.** Each block's code is emitted by the
+  existing per-block compiler (inline instructions, FPR cache, loops and
+  forward regions inside a block, fallbacks), so correctness work done there
+  carries over. Timing is charged per block exactly as now.
+- **Invalidation.** All of a function's blocks share one table slot. When the
+  game changes code (icbi), destroying any member block disables the whole
+  function (every member goes back to the per-block path) and frees it once.
+
+## Preparing ("Optimize game performance?")
+
+On launching a supported game, the arcade asks once (remembered per game):
+"Optimize game performance? This prepares the game for faster play and may
+take a little while." Yes turns on the core option `dolphin_aot`; then, once
+the game's main program is in memory and running:
+
+1. **Find the code.** The main program (DOL) lists its code sections. Function
+   starts: the entry point, every `bl` target inside the code, and standard
+   prologues (`stwu r1,-N(r1)`) after a `blr`. A function runs to the next
+   start.
+2. **Find each function's blocks.** From its start, compile blocks with the
+   normal analyzer (branch following off, so calls end blocks and their
+   return points start new ones) and follow every direct branch target and
+   fall-through inside the function (worklist).
+3. **Compile** each function's blocks into one wasm function (above), in
+   modules of many functions, with progress reported to the page ("Preparing
+   … 37%").
+4. **REL modules** (Twilight Princess keeps much of its game code in modules
+   linked later): left to the JIT at first; prepared when they're linked
+   (OSLink) in a later step.
+5. **Budget.** Everything goes through the normal block cache (128 MB of
+   operand space: a whole main program fits) and the browser's code space;
+   the size of what's compiled and the time it takes are logged, with a
+   budget (`DOLPHIN_AOT_BUDGET_MB`) until real numbers from Twilight Princess
+   say what's safe.
+
+Later: remember which functions were hot (addresses only, kept in the
+player's browser) so later boots prepare those first; cache compiled code
+locally once it's position-independent. Nothing derived from game code ever
+goes to the arcade's servers.
+
+## Switches
+
+- `dolphin_aot` core option (the arcade's prompt sets it).
+- `DOLPHIN_AOT=0/1` overrides it; `DOLPHIN_AOT_PIN=0` keeps the function
+  compiler but flushes registers at every block like the block JIT (A/B of
+  the register part alone); `DOLPHIN_AOT_BUDGET_MB`.
+- `Module.dolphinAotStats()`: functions found / compiled, blocks, wasm bytes,
+  time, entries and internal jumps.
+
+## Test plan
+
+1. test-content benches (fpbench, psqtest, transbench, judgebench, retbench,
+   lcbench, brtest): identical checksums with AOT on and off, single and dual
+   core; speed on each.
+2. Twilight Princess (Jared): boot with the prompt, Ordon and Hyrule Field,
+   fps with AOT on/off, `dolphinAotStats()`, a trace each.
+3. Then the other heavy games (Wind Waker, TTYD), and REL preparation.
