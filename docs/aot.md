@@ -86,3 +86,45 @@ goes to the arcade's servers.
 2. Twilight Princess (Jared): boot with the prompt, Ordon and Hyrule Field,
    fps with AOT on/off, `dolphinAotStats()`, a trace each.
 3. Then the other heavy games (Wind Waker, TTYD), and REL preparation.
+
+## Status (2026-12-14, first working version)
+
+Built as designed, with three changes found by measuring:
+
+- **Basic blocks, not the JIT's long blocks.** The first version compiled
+  every entry point with the JIT's usual long blocks (conditional continue +
+  branch following); they overlap, so code was compiled many times over
+  (psqtest: 4.3 MB of wasm for 104 blocks, too big for V8 to optimize: 58%
+  slower). Now each function's leaders come from its decoded instructions
+  (start, branch targets, return points, reachable code only) and each block
+  runs to the next leader (`Analyze` with a size cap; existing blocks over
+  the range are invalidated first): no instruction is compiled twice
+  (psqtest 0.3 MB). Conditional branches still don't end blocks (their
+  fall-through stays inline; `DOLPHIN_AOT_CC=0` ends them), and a branch
+  back to a block's own start loops in place.
+- **Calls are wasm calls.** A call (bl/bctrl/blrl) to another AOT function
+  calls it directly (looked up through the fast block map; only AOT
+  functions, `WASM_JIT_AOT` in `calls`; depth up to 32). While a function
+  was called that way its exits return instead of chaining; back in the
+  caller, at the return point with time left, the pinned registers are
+  reloaded and it carries on inline, else the dispatcher takes over from
+  memory. retbench went from -22% to -9% with it. `DOLPHIN_AOT_CALLS=0`
+  turns it off.
+- **Pinned registers** gave no measurable difference on the test programs
+  (`DOLPHIN_AOT_PIN=0` vs 1 within noise); kept, decided by real games.
+
+Test programs (SwiftShader box, 2 cores, single runs, iterations/s, noisy
+by ±20%): checksums identical with AOT off and on for all six.
+
+| program | AOT off | AOT on |
+|---|---|---|
+| psqtest | 3894 | 5618 (+44%) |
+| transbench | 358 | 621 (+73%) |
+| judgebench | 355 | 507 (+43%) |
+| retbench | 1234 | 1126 (-9%) |
+
+To try it: `DOLPHIN_AOT=1` (in `jl-emu-globals` on the site) or the core
+option "Optimize Game Code"; `DOLPHIN_AOT_DEBUG=1` logs every function's
+size. The console prints `[aot] main program: …` at boot and `[aot] prepared
+N functions (…) in … s` when done; `EJS_emulator.Module.aotStats` has the
+numbers.

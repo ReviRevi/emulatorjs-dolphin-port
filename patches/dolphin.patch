@@ -2011,7 +2011,7 @@ index e162b6e0b3..ed029525d7 100644
  #ifdef USE_RETRO_ACHIEVEMENTS
    AchievementManager::GetInstance().FilterApprovedPatches(s_on_frame, sconfig.GetGameID(),
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-index 3ec24a3016..c452c8c5a6 100644
+index 3ec24a3016..afaa464a8d 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 @@ -2,6 +2,13 @@
@@ -2113,18 +2113,21 @@ index 3ec24a3016..c452c8c5a6 100644
    auto& ppc_state = m_ppc_state;
    while (true)
    {
-@@ -97,6 +166,10 @@ void CachedInterpreter::Run()
+@@ -97,6 +166,13 @@ void CachedInterpreter::Run()
      // Start new timing slice
      // NOTE: Exceptions may change PC
      core_timing.Advance();
 +#ifdef __EMSCRIPTEN__
 +    s_stat_slices++;
 +    WasmJitSliceTick();
++    // AOT (docs/aot.md): prepare once requested and the game's code runs.
++    if (WasmAotPending() && AotReady())
++      AotPrepare();
 +#endif
  
      do
      {
-@@ -132,6 +205,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+@@ -132,6 +208,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
    return 0;
  }
  
@@ -2143,7 +2146,7 @@ index 3ec24a3016..c452c8c5a6 100644
  template <bool write_pc>
  s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
                                   const InterpretOperands& operands)
-@@ -354,6 +439,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -354,6 +442,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
    auto& cpu = m_system.GetCPU();
    auto& breakpoints = power_pc.GetBreakPoints();
  
@@ -2154,7 +2157,7 @@ index 3ec24a3016..c452c8c5a6 100644
    if (IsProfilingEnabled())
      Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
  
-@@ -409,7 +498,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -409,7 +501,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
        if (op.branchIsIdleLoop)
          Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
        if (op.canEndBlock)
@@ -2187,30 +2190,38 @@ index 3ec24a3016..c452c8c5a6 100644
    }
    if (code_block.m_broken)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
-index dd940e89a2..6cd9bc9d1f 100644
+index dd940e89a2..c1b1f286be 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,9 @@
  #pragma once
  
  #include <cstddef>
++#include <string>
++#include <unordered_map>
 +#include <vector>
  
  #include "Common/CommonTypes.h"
  #include "Common/RangeSizeSet.h"
-@@ -22,6 +23,11 @@ enum class State;
+@@ -22,6 +25,17 @@ enum class State;
  }
  class Interpreter;
  
 +#ifdef __EMSCRIPTEN__
 +// WebAssembly JIT on, with long blocks (DOLPHIN_WASM_JIT_LONGBLOCKS, default 1).
 +bool WasmJitBlocksEnabled();
++// AOT (docs/aot.md): the game being booted (a disc image or a .dol), so the
++// prepare pass can read its main program's header; and a request to prepare
++// once its code is running (the core option, or Module._dolphin_aot_request).
++void WasmAotSetGame(const std::string& path);
++void WasmAotRequest();
++bool WasmAotPending();
 +#endif
 +
  class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
  {
  public:
-@@ -54,6 +60,17 @@ public:
+@@ -54,6 +68,17 @@ public:
    std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
  
    JitBaseBlockCache* GetBlockCache() override { return &m_block_cache; }
@@ -2228,7 +2239,7 @@ index dd940e89a2..6cd9bc9d1f 100644
    const char* GetName() const override { return "Cached Interpreter"; }
    const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
  
-@@ -72,6 +89,19 @@ private:
+@@ -72,6 +97,45 @@ private:
  
    void LogGeneratedCode() const;
  
@@ -2237,6 +2248,32 @@ index dd940e89a2..6cd9bc9d1f 100644
 +  static s32 WasmEntry(PowerPC::PowerPCState& ppc_state, const WasmEntryOperands& operands);
 +  static s32 WasmEntry(std::ostream& stream, const WasmEntryOperands& operands);
 +  void CompileWasm(WasmEntryOperands& entry);
++  // A PowerPC function compiled as one unit (docs/aot.md): its address range.
++  struct WasmAotFn
++  {
++    u32 lo;  // first block's address (lowest)
++    u32 hi;  // past the last block
++  };
++  bool EmitWasmCode(const std::vector<WasmEntryOperands*>& members, const WasmAotFn* fn,
++                    u32 pinned, u32 pinned_written, std::vector<u8>& out, u32& used,
++                    u32& written);
++  static bool s_wasm_dry;          // first (sizing) pass: no counters
++  // AOT groups: the blocks of one PowerPC function sharing one compiled
++  // function (table slot). Destroying any member dissolves the group.
++  struct AotGroup
++  {
++    std::vector<WasmEntryOperands*> members;
++    u32 slot = 0;
++  };
++  static std::vector<AotGroup> s_aot_groups;
++  static std::unordered_map<const WasmEntryOperands*, u32> s_aot_member;
++  static void AotDissolve(u32 group, const WasmEntryOperands* destroyed);
++  static void AotDetach(WasmEntryOperands& entry);
++  bool AotJit(u32 address, u32 max_instructions);
++  WasmEntryOperands* AotEntryAt(u32 address, u32 max_instructions);
++  void AotPrepare();
++  bool AotReady() const;
++  static u32 s_aot_jump_sites;     // jumps between a function's blocks, as compiled
 +  // Compiled blocks waiting to be installed together as one module.
 +  struct WasmBatchItem;
 +  static void WasmBatchFlush();
@@ -2248,7 +2285,7 @@ index dd940e89a2..6cd9bc9d1f 100644
    struct StartProfiledBlockOperands;
    template <bool profiled>
    struct EndBlockOperands;
-@@ -81,6 +111,7 @@ private:
+@@ -81,6 +145,7 @@ private:
    struct WriteBrokenBlockNPCOperands;
    struct CheckHaltOperands;
    struct CheckIdleOperands;
@@ -2256,7 +2293,7 @@ index dd940e89a2..6cd9bc9d1f 100644
  
    static s32 StartProfiledBlock(PowerPC::PowerPCState& ppc_state,
                                  const StartProfiledBlockOperands& operands);
-@@ -110,6 +141,11 @@ private:
+@@ -110,6 +175,11 @@ private:
    static s32 CheckBreakpoint(std::ostream& stream, const CheckHaltOperands& operands);
    static s32 CheckIdle(PowerPC::PowerPCState& ppc_state, const CheckIdleOperands& operands);
    static s32 CheckIdle(std::ostream& stream, const CheckIdleOperands& operands);
@@ -2268,7 +2305,7 @@ index dd940e89a2..6cd9bc9d1f 100644
  
    Common::RangeSizeSet<u8*> m_free_ranges;
    CachedInterpreterBlockCache m_block_cache;
-@@ -135,6 +171,14 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
+@@ -135,6 +205,14 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
    JitBlock::ProfileData* profile_data;
  };
  
@@ -2283,7 +2320,7 @@ index dd940e89a2..6cd9bc9d1f 100644
  struct CachedInterpreter::InterpretOperands
  {
    Interpreter& interpreter;
-@@ -174,3 +218,15 @@ struct CachedInterpreter::CheckIdleOperands
+@@ -174,3 +252,15 @@ struct CachedInterpreter::CheckIdleOperands
    CoreTiming::CoreTimingManager& core_timing;
    u32 idle_pc;
  };
@@ -2325,10 +2362,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..73e03d4578
+index 0000000000..03675ee6c2
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,4117 @@
+@@ -0,0 +1,4984 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2366,6 +2403,9 @@ index 0000000000..73e03d4578
 +#include <vector>
 +
 +#include <emscripten.h>
++#include <emscripten/threading.h>
++#include <cstdlib>
++#include <cstring>
 +#include <fmt/ostream.h>
 +
 +#include <algorithm>
@@ -2386,6 +2426,14 @@ index 0000000000..73e03d4578
 +#include "Core/PowerPC/Interpreter/Interpreter.h"
 +#include "Core/PowerPC/PPCTables.h"
 +#include "Core/PowerPC/PowerPC.h"
++#include "Common/IOFile.h"
++#include "Common/Swap.h"
++#include "Core/Core.h"
++#include "DiscIO/DiscUtils.h"
++#include "DiscIO/Volume.h"
++#include <atomic>
++#include <optional>
++#include <set>
 +
 +// clang-format off
 +// Instantiates a module of `count` block functions (exports f0..f<count-1>)
@@ -2501,6 +2549,10 @@ index 0000000000..73e03d4578
 +{
 +constexpr u32 WASM_JIT_NEVER = 0xffffffff;    // compile failed: stay interpreted
 +constexpr u32 WASM_JIT_PENDING = 0xfffffffe;  // compiled, waiting in the batch
++constexpr u32 WASM_JIT_AOT = 0xfffffffd;      // a block of an AOT function (docs/aot.md)
++// Direct calls between AOT functions in progress (wasm-level nesting).
++alignas(4) static u32 s_aot_call_depth = 0;
++constexpr u32 AOT_MAX_CALL_DEPTH = 32;
 +
 +// Locals of a compiled block function.
 +enum Local : u32
@@ -2594,6 +2646,7 @@ index 0000000000..73e03d4578
 +  }
 +  void Use(u32 r)
 +  {
++    ever_used |= 1u << r;
 +    if (loaded & (1u << r))
 +      return;
 +    c.I32ConstU(m.ppc);
@@ -2609,6 +2662,7 @@ index 0000000000..73e03d4578
 +    c.LocalSet(L_GPR0 + r);
 +    loaded |= 1u << r;
 +    dirty |= 1u << r;
++    ever_used |= 1u << r;
 +  }
 +  void SetGPRFromLocal(u32 r, u32 local)
 +  {
@@ -2619,6 +2673,7 @@ index 0000000000..73e03d4578
 +  // them dirty).
 +  void Flush(bool keep_dirty = false)
 +  {
++    ever_dirty |= dirty;
 +    for (u32 r = 0; r < 32; r++)
 +    {
 +      if (!(dirty & (1u << r)))
@@ -2632,7 +2687,68 @@ index 0000000000..73e03d4578
 +    FlushF(keep_dirty);
 +  }
 +  // After something that may have written registers in PowerPCState.
-+  void Invalidate() { loaded = dirty = 0; floaded = 0; fdirty = 0; }
++  void Invalidate()
++  {
++    ever_dirty |= dirty;
++    loaded = dirty = 0;
++    floaded = 0;
++    fdirty = 0;
++  }
++
++  // ---- whole functions (AOT, docs/aot.md) ----
++  // In a function compiled as one unit, the GPRs in `pinned` stay in their
++  // locals across all of its blocks, loops and branches: loaded on entry,
++  // written back only before something that reads PowerPCState or leaves
++  // (Flush, as before), reloaded lazily after something that may have
++  // written them (Invalidate, as before). At points where paths meet (a
++  // loop's head and back-edge, a forward region's branch and join, a jump to
++  // another block of the function) every pinned register must be in its
++  // local (Sync) and is assumed changed if the function writes it at all
++  // (MarkPinnedDirty), so every exit writes back whatever may differ.
++  u32 pinned = 0;
++  u32 pinned_written = 0;
++  // Every register read or written / left dirty, for the first (sizing) pass.
++  u32 ever_used = 0;
++  u32 ever_dirty = 0;
++  void Sync()
++  {
++    for (u32 r = 0; r < 32; r++)
++      if ((pinned & ~loaded) & (1u << r))
++        Use(r);
++  }
++  // Sync on one branch only: the other path keeps its own state.
++  void SyncInBranch()
++  {
++    const u32 loaded0 = loaded;
++    Sync();
++    loaded = loaded0;
++  }
++  void MarkPinnedDirty() { dirty |= pinned & pinned_written & loaded; }
++  // Write back the registers that aren't pinned (and the FPRs).
++  void FlushUnpinned(bool keep_dirty)
++  {
++    ever_dirty |= dirty;
++    for (u32 r = 0; r < 32; r++)
++    {
++      if (!((dirty & ~pinned) & (1u << r)))
++        continue;
++      c.I32ConstU(m.ppc);
++      c.LocalGet(L_GPR0 + r);
++      c.I32Store(m.gpr + 4 * r);
++    }
++    if (!keep_dirty)
++      dirty &= pinned;
++    FlushF(keep_dirty);
++  }
++  // At the start of a block of the function: pinned registers are in their
++  // locals (every way in syncs them); FPRs aren't cached.
++  void EnterPinned()
++  {
++    loaded = pinned;
++    dirty = pinned & pinned_written;
++    floaded = 0;
++    fdirty = 0;
++  }
 +  // Reload r from PowerPCState into its local (it stays marked loaded).
 +  void Reload(u32 r)
 +  {
@@ -5514,6 +5630,19 @@ index 0000000000..73e03d4578
 +  std::vector<u8> code;  // function body
 +};
 +std::vector<CachedInterpreter::WasmBatchItem> CachedInterpreter::s_wasm_batch;
++namespace
++{
++// AOT state (docs/aot.md; the code is further down).
++struct AotDol
++{
++  std::vector<std::pair<u32, u32>> text;  // address, size
++  u32 entry = 0;
++};
++std::optional<AotDol> s_aot_dol;
++std::atomic<bool> s_aot_requested{false};
++}  // namespace
++bool CachedInterpreter::s_wasm_dry = false;
++u32 CachedInterpreter::s_aot_jump_sites = 0;
 +size_t CachedInterpreter::s_wasm_batch_bytes = 0;
 +u32 CachedInterpreter::s_wasm_batch_age = 0;
 +
@@ -5548,6 +5677,8 @@ index 0000000000..73e03d4578
 +    return;
 +  auto& entry =
 +      *reinterpret_cast<WasmEntryOperands*>(block.normalEntry + sizeof(AnyCallback));
++  if (const auto it = s_aot_member.find(&entry); it != s_aot_member.end())
++    AotDissolve(it->second, &entry);  // frees the function; entry.fn is 0 after
 +  if (entry.fn != 0)
 +    dolphin_wasm_jit_free(static_cast<int>(entry.fn));
 +  if (entry.calls == WASM_JIT_PENDING)
@@ -5591,9 +5722,43 @@ index 0000000000..73e03d4578
 +    entry.calls = WASM_JIT_NEVER;
 +    return;
 +  }
-+  JitBlock& block = *entry.block;
-+  const u8* p = reinterpret_cast<const u8*>(&entry) + sizeof(WasmEntryOperands);
-+  const u8* const end = block.near_end;
++  std::vector<u8> code;
++  u32 used = 0, written = 0;
++  if (!EmitWasmCode({&entry}, nullptr, 0, 0, code, used, written))
++    return;
++  // Into the batch: installed with the next module (WasmBatchFlush). Until
++  // then the block keeps running interpreted.
++  WasmBatchItem item;
++  item.entry = &entry;
++  item.addr = entry.block->effectiveAddress;
++  item.code = std::move(code);
++  s_wasm_batch_bytes += item.code.size();
++  s_wasm_batch.push_back(std::move(item));
++  entry.calls = WASM_JIT_PENDING;
++  if (s_wasm_batch.size() >= WasmBatchMax() || s_wasm_batch_bytes >= WASM_BATCH_MAX_BYTES)
++    WasmBatchFlush();
++}
++
++// Emits the WebAssembly body for `members`: one block (fn == nullptr; the
++// block JIT, unchanged), or a whole PowerPC function made of many blocks
++// (docs/aot.md): a dispatch on pc to the block to run, the blocks one after
++// another, jumps between them as branches back to the dispatch, and GPRs in
++// `pinned` kept in locals throughout. Returns false if a block can't be
++// compiled (an unknown callback). `used` / `written`: the GPRs the code reads
++// or writes (for the first, sizing pass).
++bool CachedInterpreter::EmitWasmCode(const std::vector<WasmEntryOperands*>& members,
++                                     const WasmAotFn* fn, u32 pinned, u32 pinned_written,
++                                     std::vector<u8>& out, u32& used, u32& written)
++{
++  using namespace WasmJit;
++  const int mode = dolphin_wasm_jit_mode();
++  WasmEntryOperands* entryp = members[0];
++  JitBlock* bp = entryp->block;
++  const u8* p = reinterpret_cast<const u8*>(entryp) + sizeof(WasmEntryOperands);
++  const u8* end = bp->near_end;
++  // How deep the function's dispatch loop is from a block's top level (past
++  // the block's own loop): see the layout below.
++  u32 fn_top_extra = 0;
 +
 +  const u32 ppc = static_cast<u32>(reinterpret_cast<uintptr_t>(&m_ppc_state));
 +  const u32 off_pc = offsetof(PowerPC::PowerPCState, pc);
@@ -5644,7 +5809,7 @@ index 0000000000..73e03d4578
 +      static_cast<u32>(reinterpret_cast<uintptr_t>(&m_system.GetGPFifo())),
 +      memory.GetRamSizeReal(),
 +      FastRamMapped(),
-+      (block.feature_flags & FEATURE_FLAG_MSR_DR) != 0,
++      (bp->feature_flags & FEATURE_FLAG_MSR_DR) != 0,
 +      static_cast<u32>(reinterpret_cast<uintptr_t>(memory.GetL1Cache())),
 +      memory.GetL1Cache() ? memory.GetL1CacheSize() : 0,
 +  };
@@ -5653,6 +5818,8 @@ index 0000000000..73e03d4578
 +  CodeWriter c;
 +  Emitter emitter(c, machine);
 +  emitter.fdefer = s_fpr_cache && s_fpr_defer;
++  emitter.pinned = pinned;
++  emitter.pinned_written = pinned_written;
 +  auto call_callback = [&](AnyCallback cb, const u8* payload) {
 +    // if (cb(ppc_state, payload) == 0) return;
 +    emitter.Flush();
@@ -5674,7 +5841,7 @@ index 0000000000..73e03d4578
 +  // function (0: let the dispatcher handle it).
 +  const bool can_chain = m_block_cache.UsesFastBlockMapFallback();
 +  const bool tail_calls = dolphin_wasm_jit_tailcalls() != 0;
-+  const u32 entry_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(&entry));
++  u32 entry_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(entryp));
 +  const u32 fast_map =
 +      static_cast<u32>(reinterpret_cast<uintptr_t>(m_block_cache.GetFastBlockMapFallback()));
 +  const u32 wasm_entry_cb = static_cast<u32>(reinterpret_cast<uintptr_t>(AnyCallbackCast(WasmEntry)));
@@ -5693,9 +5860,16 @@ index 0000000000..73e03d4578
 +  };
 +  const u32 ret_stack = static_cast<u32>(reinterpret_cast<uintptr_t>(s_ret_stack));
 +  const u32 ret_sp = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_ret_sp));
++  auto is_call = [](UGeckoInstruction i) {
++    return ((i.OPCD == 18 || i.OPCD == 16) && i.LK) ||
++           (i.OPCD == 19 && (i.SUBOP10 == 528 || i.SUBOP10 == 16) && i.LK);
++  };
++  const u32 depth_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_aot_call_depth));
 +  auto end_block_inline = [&](const EndBlockOperands<false>& op, u32 loop_depth = 0,
-+                              bool in_branch = false, int kind = 0, u32 ret_pc = 0) {
-+    emitter.Flush(in_branch);
++                              bool in_branch = false, int kind = 0, u32 ret_pc = 0,
++                              bool call = false) {
++    if (!fn)
++      emitter.Flush(in_branch);
 +    if (kind == 1 && s_exit_cache_on)
 +    {
 +      // A call: push { its return point's slot, the return address }.
@@ -5735,6 +5909,144 @@ index 0000000000..73e03d4578
 +    c.I32Sub();
 +    c.LocalTee(L_T);
 +    c.I32Store(machine.downcount);
++    if (fn)
++    {
++      // Out of time: write everything back and leave to the dispatcher.
++      c.LocalGet(L_T);
++      c.I32Const(0);
++      c.I32LeS();
++      c.If();
++      emitter.Flush(true);
++      c.I32Const(0);
++      c.Return();
++      c.End();
++      // Back to this block's start: loop right here.
++      c.I32ConstU(ppc);
++      c.I32Load(machine.pc);
++      c.I32ConstU(bp->effectiveAddress);
++      c.I32Eq();
++      c.If();
++      emitter.FlushUnpinned(true);
++      emitter.SyncInBranch();
++      c.Br(loop_depth + 1);
++      c.End();
++      // A block of this function: back to its dispatch, registers in place.
++      c.I32ConstU(ppc);
++      c.I32Load(machine.pc);
++      c.I32ConstU(fn->lo);
++      c.I32Sub();
++      c.I32ConstU(fn->hi - fn->lo);
++      c.I32LtU();
++      c.If();
++      emitter.FlushUnpinned(true);
++      emitter.SyncInBranch();
++      s_aot_jump_sites++;
++      c.Br(loop_depth + 1 + fn_top_extra);
++      c.End();
++      if (call && WebGLDebugFlag("DOLPHIN_AOT_CALLS", 1))
++      {
++        // A call to another AOT function: call it right here (a wasm call),
++        // and carry on inline when it comes back to the return point.
++        c.I32ConstU(depth_addr);
++        c.I32Load();
++        c.I32ConstU(AOT_MAX_CALL_DEPTH);
++        c.I32LtU();
++        c.If();
++        c.Block();  // $nocall
++        // entry = fast_map[(pc >> 2) & mask] -> block -> normalEntry operands
++        c.I32ConstU(ppc);
++        c.I32Load(machine.pc);
++        c.LocalTee(L_V);
++        c.I32Const(2);
++        c.I32ShrU();
++        c.I32ConstU(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK);
++        c.I32And();
++        c.I32Const(2);
++        c.I32Shl();
++        c.I32ConstU(fast_map);
++        c.I32Add();
++        c.I32Load();
++        c.LocalTee(L_E);
++        c.I32Eqz();
++        c.BrIf(0);
++        c.LocalGet(L_E);
++        c.I32Load(offsetof(JitBlockData, effectiveAddress));
++        c.LocalGet(L_V);
++        c.I32Ne();
++        c.LocalGet(L_E);
++        c.I32Load(offsetof(JitBlockData, feature_flags));
++        c.I32ConstU(ppc);
++        c.I32Load(machine.feature_flags);
++        c.I32Ne();
++        c.I32Or();
++        c.BrIf(0);
++        c.LocalGet(L_E);
++        c.I32Load(offsetof(JitBlockData, normalEntry));
++        c.LocalTee(L_E);
++        c.I32Load();
++        c.I32ConstU(wasm_entry_cb);
++        c.I32Ne();
++        c.BrIf(0);
++        c.LocalGet(L_E);
++        c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, calls));
++        c.I32ConstU(WASM_JIT_AOT);
++        c.I32Ne();
++        c.BrIf(0);
++        c.LocalGet(L_E);
++        c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, fn));
++        c.LocalTee(L_E);
++        c.I32Eqz();
++        c.BrIf(0);
++        emitter.Flush(true);
++        c.I32ConstU(depth_addr);
++        c.I32ConstU(depth_addr);
++        c.I32Load();
++        c.I32Const(1);
++        c.I32Add();
++        c.I32Store();
++        c.Loop();  // a callee may hand back another function to run
++        c.LocalGet(L_E);
++        c.CallIndirect(TYPE_I_V);
++        c.LocalTee(L_E);
++        c.BrIf(0);
++        c.End();
++        c.I32ConstU(depth_addr);
++        c.I32ConstU(depth_addr);
++        c.I32Load();
++        c.I32Const(1);
++        c.I32Sub();
++        c.I32Store();
++        // Back at the return point with time left: reload the pinned
++        // registers (the callee may have changed any) and go on there.
++        c.I32ConstU(ppc);
++        c.I32Load(machine.pc);
++        c.I32ConstU(ret_pc);
++        c.I32Eq();
++        c.I32ConstU(ppc);
++        c.I32Load(machine.downcount);
++        c.I32Const(0);
++        c.I32GtS();
++        c.I32And();
++        c.If();
++        for (u32 r = 0; r < 32; r++)
++          if (emitter.pinned & (1u << r))
++            emitter.Reload(r);
++        c.Br(loop_depth + 3 + fn_top_extra);
++        c.End();
++        c.I32Const(0);  // anything else: the dispatcher takes it from memory
++        c.Return();
++        c.End();  // $nocall
++        c.End();
++      }
++      emitter.Flush(in_branch);
++      // Called directly by another AOT function: return to it, don't chain.
++      c.I32ConstU(depth_addr);
++      c.I32Load();
++      c.If();
++      c.I32Const(0);
++      c.Return();
++      c.End();
++    }
 +    if (!can_chain)
 +    {
 +      c.I32Const(0);
@@ -5750,17 +6062,21 @@ index 0000000000..73e03d4578
 +    c.End();
 +    // Tight loop: the block branches to itself. Run it again here, unless it
 +    // was destroyed meanwhile (OnDestroyBlock clears entry.fn; the operands'
-+    // memory is only reused at the next compile).
-+    c.I32ConstU(ppc);
-+    c.I32Load(machine.pc);
-+    c.I32ConstU(block.effectiveAddress);
-+    c.I32Eq();
-+    c.I32ConstU(entry_addr);
-+    c.I32Load(offsetof(WasmEntryOperands, fn));
-+    c.I32Const(0);
-+    c.I32Ne();
-+    c.I32And();
-+    c.BrIf(loop_depth);  // the function-wide loop
++    // memory is only reused at the next compile). (Function mode: covered by
++    // the jump back to the dispatch above.)
++    if (!fn)
++    {
++      c.I32ConstU(ppc);
++      c.I32Load(machine.pc);
++      c.I32ConstU(bp->effectiveAddress);
++      c.I32Eq();
++      c.I32ConstU(entry_addr);
++      c.I32Load(offsetof(WasmEntryOperands, fn));
++      c.I32Const(0);
++      c.I32Ne();
++      c.I32And();
++      c.BrIf(loop_depth);  // the function-wide loop
++    }
 +    // This exit's cache slot: the block it went to last time, if nothing
 +    // has been destroyed since.
 +    const u32 slot = s_exit_cache_on ?
@@ -5921,6 +6237,56 @@ index 0000000000..73e03d4578
 +    }
 +  };
 +
++  // Function mode layout:
++  //   (load the pinned GPRs)
++  //   loop $top
++  //     block $default
++  //       block $b[n-1] ... block $b0
++  //         br_table on (pc - lo) / 4 -> $b<i> for each block's address, else $default
++  //       end   <block 0's code>
++  //       ...
++  //       end   <block n-1's code>
++  //     end   <$default: not a block start: write back, leave>
++  //   end
++  // A block's code is its own loop (as in the block JIT) followed by
++  // `unreachable` (every block ends in an exit or a jump).
++  const size_t nmem = members.size();
++  if (fn)
++  {
++    for (u32 r = 0; r < 32; r++)
++      if (pinned & (1u << r))
++        emitter.Use(r);
++    c.Loop();
++    c.Block();
++    for (size_t i = 0; i < nmem; i++)
++      c.Block();
++    std::vector<u32> table((fn->hi - fn->lo) / 4, static_cast<u32>(nmem));
++    for (size_t i = 0; i < nmem; i++)
++      table[(members[i]->block->effectiveAddress - fn->lo) / 4] = static_cast<u32>(i);
++    c.I32ConstU(ppc);
++    c.I32Load(machine.pc);
++    c.I32ConstU(fn->lo);
++    c.I32Sub();
++    c.I32Const(2);
++    c.I32ShrU();
++    c.BrTable(table, static_cast<u32>(nmem));
++  }
++  for (size_t mi = 0; mi < nmem; mi++)
++  {
++  entryp = members[mi];
++  bp = entryp->block;
++  p = reinterpret_cast<const u8*>(entryp) + sizeof(WasmEntryOperands);
++  end = bp->near_end;
++  entry_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(entryp));
++  if (fn)
++  {
++    c.End();  // $b<mi>
++    fn_top_extra = static_cast<u32>(nmem - mi) + 1;
++    if (pinned)
++      emitter.EnterPinned();
++    else
++      emitter.Invalidate();
++  }
 +  c.Loop();  // target of the tight-loop branch in end_block_inline
 +
 +  // ---- forward branches inside the block ----
@@ -6023,7 +6389,7 @@ index 0000000000..73e03d4578
 +  // region from the target to the branch becomes a WebAssembly loop.
 +  // head -> back-branch address (the outermost when several share a head).
 +  std::map<u32, u32> loop_heads;
-+  if (scan_ok && !branch_watch && (block.feature_flags & FEATURE_FLAG_PERFMON) == 0 &&
++  if (scan_ok && !branch_watch && (bp->feature_flags & FEATURE_FLAG_PERFMON) == 0 &&
 +      WebGLDebugFlag("DOLPHIN_WASM_JIT_LOOPS", 1) != 0)
 +  {
 +    std::vector<std::pair<u32, u32>> cand;
@@ -6044,7 +6410,7 @@ index 0000000000..73e03d4578
 +      const u32 bpc = scan[k].pc;
 +      const u32 tgt = u32(SignExt16(s16(bi.BD << 2))) + (bi.AA ? 0 : bpc);
 +      const auto& eop = *reinterpret_cast<const EndBlockIfTakenOperands*>(scan[j].p + sizeof(AnyCallback));
-+      if (tgt >= bpc || tgt == block.effectiveAddress || eop.fallthrough_pc != bpc + 4)
++      if (tgt >= bpc || tgt == bp->effectiveAddress || eop.fallthrough_pc != bpc + 4)
 +        continue;
 +      // walk back: consecutive addresses down to the target, no block ends
 +      u32 expect = bpc;
@@ -6095,6 +6461,7 @@ index 0000000000..73e03d4578
 +  auto close_region = [&] {
 +    const Region r = regions.back();
 +    regions.pop_back();
++    emitter.Sync();  // pinned GPRs are in their locals on both paths
 +    // fall-through path: write back registers first loaded in here and changed
 +    const u32 spill = emitter.dirty & ~r.loaded0;
 +    for (u32 reg = 0; reg < 32; reg++)
@@ -6120,6 +6487,7 @@ index 0000000000..73e03d4578
 +    emitter.dirty &= emitter.loaded;
 +    emitter.floaded &= r.floaded0;  // FPRs first cached in here: unknown after it
 +    emitter.fdirty &= emitter.floaded;
++    emitter.MarkPinnedDirty();  // changed on the taken path, perhaps
 +  };
 +  while (p < end)
 +  {
@@ -6142,11 +6510,24 @@ index 0000000000..73e03d4578
 +            fits = false;
 +        if (fits)
 +        {
-+          emitter.Flush();
-+          emitter.Invalidate();
++          if (emitter.pinned)
++          {
++            // Pinned GPRs stay in their locals; the rest as before.
++            emitter.FlushUnpinned(false);
++            emitter.loaded &= emitter.pinned;
++            emitter.floaded = 0;
++            emitter.Sync();
++            emitter.MarkPinnedDirty();
++          }
++          else
++          {
++            emitter.Flush();
++            emitter.Invalidate();
++          }
 +          c.Loop();
 +          regions.push_back({loop_end, 0, 0, true, op.current_pc});
-+          dolphin_wasm_jit_count_loop();
++          if (!s_wasm_dry)
++            dolphin_wasm_jit_count_loop();
 +        }
 +      }
 +      prev_pc = op.current_pc;
@@ -6180,7 +6561,8 @@ index 0000000000..73e03d4578
 +        emitter.Flush();
 +        call_interpreter();
 +        emitter.Invalidate();
-+        dolphin_wasm_jit_note_fallback(PPCTables::GetInstructionName(op.inst, op.current_pc));
++        if (!s_wasm_dry)
++          dolphin_wasm_jit_note_fallback(PPCTables::GetInstructionName(op.inst, op.current_pc));
 +      }
 +      p = payload + sizeof(InterpretOperands);
 +      continue;
@@ -6193,11 +6575,11 @@ index 0000000000..73e03d4578
 +    else if (cb == AnyCallbackCast(EndBlock<false>))
 +    {
 +      size = sizeof(EndBlockOperands<false>);
-+      if ((block.feature_flags & FEATURE_FLAG_PERFMON) == 0)
++      if ((bp->feature_flags & FEATURE_FLAG_PERFMON) == 0)
 +      {
 +        end_block_inline(*reinterpret_cast<const EndBlockOperands<false>*>(payload),
 +                         static_cast<u32>(regions.size()), false, exit_kind(prev_inst),
-+                         prev_pc + 4);
++                         prev_pc + 4, is_call(prev_inst));
 +        p = payload + size;
 +        continue;
 +      }
@@ -6207,7 +6589,7 @@ index 0000000000..73e03d4578
 +    else if (cb == AnyCallbackCast(EndBlockIfTaken))
 +    {
 +      size = sizeof(EndBlockIfTakenOperands);
-+      if ((block.feature_flags & FEATURE_FLAG_PERFMON) == 0)
++      if ((bp->feature_flags & FEATURE_FLAG_PERFMON) == 0)
 +      {
 +        const auto& op = *reinterpret_cast<const EndBlockIfTakenOperands*>(payload);
 +        const u32 target = prev_inst.OPCD == 16 && !prev_inst.LK ?
@@ -6243,7 +6625,15 @@ index 0000000000..73e03d4578
 +          c.I32ConstU(ppc);
 +          c.LocalGet(L_T);
 +          c.I32Store(machine.downcount);
-+          emitter.Flush(true);
++          if (emitter.pinned)
++          {
++            emitter.FlushUnpinned(true);
++            emitter.SyncInBranch();
++          }
++          else
++          {
++            emitter.Flush(true);
++          }
 +          c.Br(2 + static_cast<u32>(regions.size() - 1 - li));
 +          c.End();
 +          end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
@@ -6262,7 +6652,15 @@ index 0000000000..73e03d4578
 +            target_ahead(p, prev_pc, target))
 +        {
 +          // taken: npc != fall-through -> jump ahead within the block
-+          emitter.Flush(true);
++          if (emitter.pinned)
++          {
++            emitter.FlushUnpinned(true);
++            emitter.Sync();
++          }
++          else
++          {
++            emitter.Flush(true);
++          }
 +          regions.push_back({target, emitter.loaded, emitter.floaded});
 +          c.Block();
 +          c.I32ConstU(ppc);
@@ -6281,7 +6679,7 @@ index 0000000000..73e03d4578
 +        c.If();
 +        end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
 +                         1 + static_cast<u32>(regions.size()), true, exit_kind(prev_inst),
-+                         prev_pc + 4);
++                         prev_pc + 4, is_call(prev_inst));
 +        c.End();
 +        p = payload + size;
 +        continue;
@@ -6324,9 +6722,9 @@ index 0000000000..73e03d4578
 +    else
 +    {
 +      WARN_LOG_FMT(DYNA_REC, "WebAssembly JIT: unknown callback in block {:08x}",
-+                   block.effectiveAddress);
-+      entry.calls = WASM_JIT_NEVER;
-+      return;
++                   bp->effectiveAddress);
++      entryp->calls = WASM_JIT_NEVER;
++      return false;
 +    }
 +    call_callback(cb, payload);
 +    p = payload + size;
@@ -6342,19 +6740,25 @@ index 0000000000..73e03d4578
 +    }
 +    close_region();
 +  }
-+  c.End();        // loop
++  c.End();  // the block's loop
++  if (fn)
++    c.Unreachable();
++  used |= emitter.ever_used | emitter.loaded;
++  written |= emitter.ever_dirty | emitter.dirty;
++  }  // members
++  if (fn)
++  {
++    c.End();  // $default: pc isn't the start of one of the function's blocks
++    emitter.loaded = pinned;
++    emitter.dirty = pinned & pinned_written;
++    emitter.Flush();
++    c.I32Const(0);
++    c.Return();
++    c.End();  // $top
++  }
 +  c.I32Const(0);  // not reached: every block ends in EndBlock
-+  // Into the batch: installed with the next module (WasmBatchFlush). Until
-+  // then the block keeps running interpreted.
-+  WasmBatchItem item;
-+  item.entry = &entry;
-+  item.addr = block.effectiveAddress;
-+  item.code = std::move(c.bytes);
-+  s_wasm_batch_bytes += item.code.size();
-+  s_wasm_batch.push_back(std::move(item));
-+  entry.calls = WASM_JIT_PENDING;
-+  if (s_wasm_batch.size() >= WasmBatchMax() || s_wasm_batch_bytes >= WASM_BATCH_MAX_BYTES)
-+    WasmBatchFlush();
++  out = std::move(c.bytes);
++  return true;
 +}
 +
 +// Installs the waiting blocks as one module. One module per block made every
@@ -6412,6 +6816,506 @@ index 0000000000..73e03d4578
 +    if (!install(&item, 1))
 +      item.entry->calls = WASM_JIT_NEVER;
 +  }
++}
++
++
++// ---------------------------------------------------------------------------
++// AOT: whole PowerPC functions compiled as one WebAssembly function each,
++// prepared at boot (docs/aot.md).
++
++namespace
++{
++
++// The 0x100-byte DOL header (big-endian): text offsets [7], data offsets [11],
++// text addresses [7], data addresses [11], text sizes [7], data sizes [11],
++// bss address, bss size, entry point.
++std::optional<AotDol> ParseDolHeader(const u8* h)
++{
++  auto be = [&](u32 off) { return Common::swap32(h + off); };
++  AotDol d;
++  for (u32 i = 0; i < 7; i++)
++  {
++    const u32 addr = be(0x48 + 4 * i), size = be(0x90 + 4 * i);
++    if (size && addr >= 0x80000000 && addr + size <= 0x81800000 && !(addr & 3))
++      d.text.emplace_back(addr, size & ~3u);
++  }
++  d.entry = be(0xe0);
++  if (d.text.empty())
++    return std::nullopt;
++  return d;
++}
++
++// Progress and results, on the page's main thread (the CPU thread is a
++// worker with its own Module): Module.aotStats, a console line when done, and
++// Module.onAotProgress(stats) if the page set one. The numbers travel as a
++// malloc'd array of 9 doubles, freed on the main thread.
++EM_JS(void, dolphin_aot_report_js, (const double* v), {
++  var a = HEAPF64.subarray(v >> 3, (v >> 3) + 9);
++  var s = { phase: a[0] === 0 ? 'preparing' : 'done', functions: a[4], blocks: a[5],
++            wasmBytes: a[6], internalJumps: a[7], skipped: a[8], ms: Math.round(a[3]),
++            progress: a[2] ? a[1] / a[2] : 1 };
++  Module['aotStats'] = s;
++  if (a[0] !== 0)
++    console.log('[aot] prepared ' + s.functions + ' functions (' + s.blocks + ' blocks, ' +
++                (s.wasmBytes / 1048576).toFixed(1) + ' MB of WebAssembly, ' + s.internalJumps +
++                ' internal jumps) in ' + (s.ms / 1000).toFixed(1) + ' s; skipped ' + s.skipped);
++  if (typeof Module['onAotProgress'] === 'function')
++    try { Module['onAotProgress'](s); } catch (e) {}
++});
++EM_JS(void, dolphin_aot_header_js, (int sections, u32 entry), {
++  console.log('[aot] main program: ' + sections + ' code sections, entry 0x' + (entry >>> 0).toString(16));
++});
++void AotReportMain(double* v)
++{
++  dolphin_aot_report_js(v);
++  free(v);
++}
++void AotHeaderMain(int sections, int entry)
++{
++  dolphin_aot_header_js(sections, static_cast<u32>(entry));
++}
++EM_JS(void, dolphin_aot_debug_js, (u32 lo, int n, int size, int single, int pinned, int written, int span), {
++  console.log('[aot] fn 0x' + (lo >>> 0).toString(16) + ': ' + n + ' blocks, ' + size + ' bytes (blocks alone ' +
++              single + '), pinned ' + pinned + ' written ' + written + ', span ' + span);
++});
++void AotDebugMain(int* v)
++{
++  dolphin_aot_debug_js(static_cast<u32>(v[0]), v[1], v[2], v[3], v[4], v[5], v[6]);
++  free(v);
++}
++void AotDebugLine(u32 lo, int n, int size, int single, int pinned, int written, int span)
++{
++  int* v = static_cast<int*>(malloc(7 * sizeof(int)));
++  v[0] = static_cast<int>(lo); v[1] = n; v[2] = size; v[3] = single; v[4] = pinned; v[5] = written; v[6] = span;
++  emscripten_async_run_in_main_runtime_thread(EM_FUNC_SIG_VI, AotDebugMain, v);
++}
++void dolphin_aot_report(int phase, int done, int total, double ms, int functions, int blocks,
++                        double bytes, int jumps, int skipped)
++{
++  double* v = static_cast<double*>(malloc(9 * sizeof(double)));
++  const double vals[9] = {double(phase), double(done), double(total), ms, double(functions),
++                          double(blocks), bytes, double(jumps), double(skipped)};
++  std::memcpy(v, vals, sizeof(vals));
++  emscripten_async_run_in_main_runtime_thread(EM_FUNC_SIG_VI, AotReportMain, v);
++}
++}  // namespace
++
++std::vector<CachedInterpreter::AotGroup> CachedInterpreter::s_aot_groups;
++std::unordered_map<const CachedInterpreter::WasmEntryOperands*, u32> CachedInterpreter::s_aot_member;
++
++void WasmAotSetGame(const std::string& path)
++{
++  s_aot_dol.reset();
++  u8 header[0x100];
++  bool ok = false;
++  std::string lower = path;
++  std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
++  if (lower.size() > 4 && lower.substr(lower.size() - 4) == ".dol")
++  {
++    File::IOFile f(path, "rb");
++    ok = f.ReadBytes(header, sizeof(header));
++  }
++  else if (std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(path))
++  {
++    const DiscIO::Partition partition = volume->GetGamePartition();
++    if (const std::optional<u64> offset = DiscIO::GetBootDOLOffset(*volume, partition))
++      ok = volume->Read(*offset, sizeof(header), header, partition);
++  }
++  if (ok)
++    s_aot_dol = ParseDolHeader(header);
++  INFO_LOG_FMT(DYNA_REC, "AOT: {} code sections in {}", s_aot_dol ? s_aot_dol->text.size() : 0,
++               path);
++  emscripten_async_run_in_main_runtime_thread(
++      EM_FUNC_SIG_VII, AotHeaderMain, s_aot_dol ? static_cast<int>(s_aot_dol->text.size()) : 0,
++      s_aot_dol ? static_cast<int>(s_aot_dol->entry) : 0);
++}
++
++void WasmAotRequest()
++{
++  s_aot_requested = true;
++}
++
++bool WasmAotPending()
++{
++  return s_aot_requested.load(std::memory_order_relaxed);
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_aot_request()
++{
++  WasmAotRequest();
++}
++
++// Ready once the game's main program runs with translation on (the boot
++// code and the apploader have finished).
++bool CachedInterpreter::AotReady() const
++{
++  if (!s_aot_dol || (m_ppc_state.msr.Hex & 0x30) != 0x30)  // IR and DR
++    return false;
++  const u32 pc = m_ppc_state.pc;
++  for (const auto& [addr, size] : s_aot_dol->text)
++    if (pc >= addr && pc < addr + size)
++      return true;
++  return false;
++}
++
++void CachedInterpreter::AotDissolve(u32 group, const WasmEntryOperands* destroyed)
++{
++  AotGroup& g = s_aot_groups[group];
++  for (WasmEntryOperands* m : g.members)
++  {
++    s_aot_member.erase(m);
++    m->fn = 0;
++    // Survivors go back to the block JIT (compiled again once they run).
++    if (m != destroyed)
++      m->calls = 0;
++  }
++  if (g.slot)
++    dolphin_wasm_jit_free(static_cast<int>(g.slot));
++  g.members.clear();
++  g.slot = 0;
++  s_exit_epoch++;  // exit cache slots may name the function
++}
++
++// Before a block joins a group: drop its own compiled function, or its place
++// in the batch.
++void CachedInterpreter::AotDetach(WasmEntryOperands& entry)
++{
++  if (entry.calls == WASM_JIT_PENDING)
++  {
++    for (size_t i = 0; i < s_wasm_batch.size(); i++)
++    {
++      if (s_wasm_batch[i].entry == &entry)
++      {
++        s_wasm_batch_bytes -= s_wasm_batch[i].code.size();
++        s_wasm_batch.erase(s_wasm_batch.begin() + i);
++        break;
++      }
++    }
++  }
++  if (entry.fn != 0)
++    dolphin_wasm_jit_free(static_cast<int>(entry.fn));
++  entry.fn = 0;
++}
++
++// Jit() without its side effects: no exception for an address that can't be
++// translated, no cache clear when space runs low (false instead).
++bool CachedInterpreter::AotJit(u32 address, u32 max_instructions)
++{
++  if (IsAlmostFull())
++    return false;
++  FreeRanges();
++  // Plain basic blocks: no branch following or conditional continue (each
++  // block ends at its branch), and no further than the next block of the
++  // function (max_instructions), so no code is compiled twice.
++  // Conditional branches don't end the block (the fall-through carries on
++  // inline, as in the block JIT); unconditional ones and calls do.
++  const bool cc = analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
++  const bool bf = analyzer.HasOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
++  if (WebGLDebugFlag("DOLPHIN_AOT_CC", 1))
++    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
++  else
++    analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
++  analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
++  const u32 nextPC = analyzer.Analyze(address, &code_block, &m_code_buffer,
++                                      std::min<size_t>(m_code_buffer.size(), max_instructions));
++  if (cc)
++    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
++  else
++    analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
++  if (bf)
++    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
++  if (code_block.m_memory_exception || !SetEmitterStateToFreeCodeRegion())
++    return false;
++  JitBlock* b = m_block_cache.AllocateBlock(address);
++  b->normalEntry = b->near_begin = GetWritableCodePtr();
++  if (!DoJit(address, b, nextPC))
++    return false;
++  b->near_end = GetWritableCodePtr();
++  b->far_begin = b->far_end = nullptr;
++  if (b->near_begin != b->near_end)
++    m_free_ranges.erase(b->near_begin, b->near_end);
++  m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
++  return true;
++}
++
++// The block at `address` (compiled now if there isn't one yet), if it's one
++// the WebAssembly JIT can take.
++CachedInterpreter::WasmEntryOperands* CachedInterpreter::AotEntryAt(u32 address, u32 max_instructions)
++{
++  // Blocks the JIT made earlier over this range (long blocks that run on
++  // past the next block of the function) go; a plain basic block replaces
++  // them. The function's earlier blocks end before `address`, so they stay.
++  m_block_cache.InvalidateICache(address, 4 * max_instructions, true);
++  if (!AotJit(address, max_instructions))
++    return nullptr;
++  JitBlock* b = m_block_cache.GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
++  if (!b || !b->normalEntry ||
++      *reinterpret_cast<const AnyCallback*>(b->normalEntry) != AnyCallbackCast(WasmEntry))
++    return nullptr;
++  auto* e = reinterpret_cast<WasmEntryOperands*>(b->normalEntry + sizeof(AnyCallback));
++  if (e->calls == WASM_JIT_NEVER || s_aot_member.count(e))
++    return nullptr;
++  return e;
++}
++
++void CachedInterpreter::AotPrepare()
++{
++  using namespace WasmJit;
++  s_aot_requested = false;
++  if (!s_aot_dol || dolphin_wasm_jit_mode() <= 0)
++    return;
++  const AotDol& dol = *s_aot_dol;
++  const double t0 = emscripten_get_now();
++  Core::CPUThreadGuard guard(m_system);
++  auto read = [&](u32 a) { return PowerPC::MMU::HostRead_Instruction(guard, a); };
++  auto section_of = [&](u32 a) -> const std::pair<u32, u32>* {
++    for (const auto& t : dol.text)
++      if (a >= t.first && a < t.first + t.second)
++        return &t;
++    return nullptr;
++  };
++
++  // 1. Function starts: the entry point, every bl target in the code, and
++  //    stack-frame prologues (stwu r1,-N(r1)) right after a blr.
++  std::set<u32> starts;
++  if (section_of(dol.entry))
++    starts.insert(dol.entry);
++  for (const auto& [addr, size] : dol.text)
++  {
++    starts.insert(addr);
++    u32 prev = 0;
++    for (u32 a = addr; a < addr + size; a += 4)
++    {
++      const UGeckoInstruction inst{read(a)};
++      if (inst.OPCD == 18 && inst.LK && !inst.AA)
++      {
++        const u32 t = a + static_cast<u32>(SignExt26(inst.LI << 2));
++        if (section_of(t))
++          starts.insert(t);
++      }
++      if ((inst.hex >> 16) == 0x9421 && (inst.hex & 0x8000) && prev == 0x4e800020)
++        starts.insert(a);
++      prev = inst.hex;
++    }
++  }
++  const std::vector<u32> sv(starts.begin(), starts.end());
++
++  // 2-3. Each function: its blocks (worklist over direct branch targets,
++  //      fall-throughs and return points inside it), then compiled as one
++  //      function, many per module.
++  const size_t budget = size_t(std::max(WebGLDebugFlag("DOLPHIN_AOT_BUDGET_MB", 96), 1)) << 20;
++  const bool pin = WebGLDebugFlag("DOLPHIN_AOT_PIN", 1) != 0;
++  constexpr size_t MAX_BLOCKS = 1024, MAX_SPAN = 1 << 16;  // per function: blocks, instructions
++  int functions = 0, blocks = 0, skipped = 0;
++  double bytes = 0;
++  const u32 jumps0 = s_aot_jump_sites;
++
++  struct Done
++  {
++    std::vector<WasmEntryOperands*> members;
++    std::vector<u8> code;
++    u32 lo;
++  };
++  std::vector<Done> batch;
++  size_t batch_bytes = 0;
++  auto install_batch = [&] {
++    if (batch.empty())
++      return;
++    auto install = [&](Done* items, size_t n) -> bool {
++      std::vector<const std::vector<u8>*> codes;
++      std::vector<std::string> names;
++      std::vector<const char*> name_ptrs;
++      for (size_t i = 0; i < n; i++)
++      {
++        codes.push_back(&items[i].code);
++        names.push_back(fmt::format("aot_{:08x}", items[i].lo));
++      }
++      for (const std::string& nm : names)
++        name_ptrs.push_back(nm.c_str());
++      const std::vector<u8> module = BuildModuleMulti(
++          {{L_I32_COUNT, I32}, {L_I64_COUNT, I64}, {L_F64_COUNT, F64}}, codes, name_ptrs);
++      if (dolphin_wasm_jit_install(module.data(), static_cast<int>(module.size()),
++                                   static_cast<int>(n), items[0].lo) != static_cast<int>(n))
++        return false;
++      for (size_t i = 0; i < n; i++)
++      {
++        const int slot = dolphin_wasm_jit_slot(static_cast<int>(i));
++        if (slot <= 0)
++          continue;
++        const u32 gid = static_cast<u32>(s_aot_groups.size());
++        s_aot_groups.push_back({items[i].members, static_cast<u32>(slot)});
++        for (WasmEntryOperands* m : items[i].members)
++        {
++          AotDetach(*m);
++          m->fn = static_cast<u32>(slot);
++          m->calls = WASM_JIT_AOT;
++          s_aot_member[m] = gid;
++        }
++        functions++;
++        blocks += static_cast<int>(items[i].members.size());
++        bytes += static_cast<double>(items[i].code.size());
++      }
++      return true;
++    };
++    if (!install(batch.data(), batch.size()))
++      for (Done& d : batch)
++        if (!install(&d, 1))
++          skipped++;
++    batch.clear();
++    batch_bytes = 0;
++    s_exit_epoch++;
++  };
++
++  for (size_t fi = 0; fi < sv.size() && bytes + batch_bytes < budget; fi++)
++  {
++    const u32 lo0 = sv[fi];
++    const auto* sec = section_of(lo0);
++    if (!sec)
++      continue;
++    u32 hi0 = sec->first + sec->second;
++    if (fi + 1 < sv.size() && sv[fi + 1] < hi0)
++      hi0 = sv[fi + 1];
++
++    // Leaders, from the decoded instructions: the start, every branch target
++    // inside the function, and every instruction after a branch, for the
++    // code reachable from the start.
++    const bool cond_continue = WebGLDebugFlag("DOLPHIN_AOT_CC", 1) != 0;
++    std::set<u32> leaders{lo0};
++    std::vector<u32> work{lo0};
++    auto lead = [&](u32 t) {
++      if (t >= lo0 && t < hi0 && !(t & 3) && leaders.insert(t).second)
++        work.push_back(t);
++    };
++    while (!work.empty() && leaders.size() < MAX_BLOCKS)
++    {
++      u32 a = work.back();
++      work.pop_back();
++      for (; a < hi0; a += 4)
++      {
++        const UGeckoInstruction i{read(a)};
++        if (i.hex == 0)
++          break;  // padding or data, not code
++        if (i.OPCD == 18)
++        {
++          if (!i.AA)
++            lead(a + static_cast<u32>(SignExt26(i.LI << 2)));
++          if (i.LK)
++            lead(a + 4);
++          break;
++        }
++        // BO with both "ignore CR" and "don't decrement" bits: always taken.
++        const bool always = (i.BO & 0x14) == 0x14;
++        if (i.OPCD == 16)
++        {
++          lead((i.AA ? 0 : a) + static_cast<u32>(SignExt16(s16(i.BD << 2))));
++          if (i.LK || always || !cond_continue)
++          {
++            lead(a + 4);
++            break;
++          }
++          continue;  // conditional: the fall-through stays in this block
++        }
++        if (i.OPCD == 19 && (i.SUBOP10 == 16 || i.SUBOP10 == 528 || i.SUBOP10 == 50))
++        {
++          // blr/bctr (and their conditional / linking forms): after a call
++          // or a conditional one, the next instruction runs too; rfi ends it.
++          if (i.SUBOP10 != 50 && (i.LK || !always))
++          {
++            if (i.LK || !cond_continue)
++            {
++              lead(a + 4);
++              break;
++            }
++            continue;
++          }
++          break;
++        }
++      }
++    }
++    // Basic blocks: each leader up to the next one. If the analyzer stops a
++    // block earlier (an instruction that ends blocks), where it stopped is a
++    // leader too.
++    std::vector<WasmEntryOperands*> members;
++    bool full = false;
++    for (auto it = leaders.begin(); it != leaders.end() && members.size() < MAX_BLOCKS; ++it)
++    {
++      const u32 a = *it;
++      const auto next = std::next(it);
++      const u32 limit = next != leaders.end() ? *next : hi0;
++      WasmEntryOperands* e = AotEntryAt(a, (limit - a) / 4);
++      if (!e)
++      {
++        if (IsAlmostFull())
++          full = true;
++        continue;
++      }
++      members.push_back(e);
++      const u32 stop = a + 4 * e->block->originalSize;
++      if (stop < limit)
++        leaders.insert(stop);  // visited later in this loop (set iterators stay valid)
++    }
++    if (full)
++      break;
++    if (members.empty())
++      continue;
++    u32 lo = 0xffffffff, hi = 0;
++    for (const WasmEntryOperands* m : members)
++    {
++      lo = std::min(lo, m->block->effectiveAddress);
++      hi = std::max(hi, m->block->effectiveAddress + 4);
++    }
++    if ((hi - lo) / 4 > MAX_SPAN)
++    {
++      skipped++;
++      continue;
++    }
++    const WasmAotFn fn{lo, hi};
++    std::vector<u8> code;
++    u32 used = 0, written = 0;
++    s_wasm_dry = true;
++    const bool ok1 = EmitWasmCode(members, &fn, 0, 0, code, used, written);
++    s_wasm_dry = false;
++    if (!ok1)
++    {
++      skipped++;
++      continue;
++    }
++    u32 used2 = 0, written2 = 0;
++    if (!EmitWasmCode(members, &fn, pin ? (used | written) : 0, written, code, used2, written2))
++    {
++      skipped++;
++      continue;
++    }
++    if (WebGLDebugFlag("DOLPHIN_AOT_DEBUG", 0))
++    {
++      // Size against the same blocks compiled one by one (block JIT).
++      size_t single = 0;
++      s_wasm_dry = true;
++      for (WasmEntryOperands* m : members)
++      {
++        std::vector<u8> one;
++        u32 u = 0, w = 0;
++        if (EmitWasmCode({m}, nullptr, 0, 0, one, u, w))
++          single += one.size();
++      }
++      s_wasm_dry = false;
++      AotDebugLine(lo, static_cast<int>(members.size()), static_cast<int>(code.size()),
++                   static_cast<int>(single), __builtin_popcount(used | written),
++                   __builtin_popcount(written), static_cast<int>((hi - lo) / 4));
++    }
++    batch_bytes += code.size();
++    batch.push_back({std::move(members), std::move(code), lo});
++    if (batch.size() >= 32 || batch_bytes >= (4u << 20))
++      install_batch();
++    if (fi % 256 == 0)
++      dolphin_aot_report(0, static_cast<int>(fi), static_cast<int>(sv.size()),
++                         emscripten_get_now() - t0, functions, blocks, bytes,
++                         static_cast<int>(s_aot_jump_sites - jumps0), skipped);
++  }
++  install_batch();
++  dolphin_aot_report(1, static_cast<int>(sv.size()), static_cast<int>(sv.size()),
++                     emscripten_get_now() - t0, functions, blocks, bytes,
++                     static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +}
 +
 +#endif  // __EMSCRIPTEN__
@@ -6478,10 +7382,10 @@ index 665329729e..8815b4e6bf 100644
  #undef LOOKUP_KV
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
 new file mode 100644
-index 0000000000..b0340bdf2a
+index 0000000000..c56f23263c
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,389 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -6592,6 +7496,15 @@ index 0000000000..b0340bdf2a
 +  void End() { Byte(0x0b); }
 +  void Br(u32 depth) { Byte(0x0c); U32(depth); }
 +  void BrIf(u32 depth) { Byte(0x0d); U32(depth); }
++  // br_table: targets[i] for index i, `fallback` for anything else.
++  void BrTable(const std::vector<u32>& targets, u32 fallback)
++  {
++    Byte(0x0e);
++    U32(static_cast<u32>(targets.size()));
++    for (u32 t : targets)
++      U32(t);
++    U32(fallback);
++  }
 +  void Return() { Byte(0x0f); }
 +  void Call(u32 func) { Byte(0x10); U32(func); }
 +  void CallIndirect(u32 type) { Byte(0x11); U32(type); U32(0); }
@@ -7060,15 +7973,16 @@ index 4aa4f140d1..bbb9eaf72e 100644
  unsigned int GetRetroSampleRate();
  unsigned int GetActiveSampleRate();
 diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
-index 6cee24f86a..047fa1553c 100644
+index 6cee24f86a..39a8f3ec97 100644
 --- a/Source/Core/DolphinLibretro/Boot.cpp
 +++ b/Source/Core/DolphinLibretro/Boot.cpp
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
 +#include "Common/GL/GLUtil.h"
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
  #include <cstdio>
  #include <libretro.h>
  #include <string>
-@@ -24,6 +25,9 @@
+@@ -24,6 +26,9 @@
  #include "Core/HW/VideoInterface.h"
  #include "Core/HW/WiimoteReal/WiimoteReal.h"
  #include "Core/PowerPC/PowerPC.h"
@@ -7078,7 +7992,7 @@ index 6cee24f86a..047fa1553c 100644
  #include "Core/System.h"
  #include "DolphinLibretro/Audio.h"
  #include "DolphinLibretro/Input.h"
-@@ -328,6 +332,22 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -328,6 +333,22 @@ bool retro_load_game(const struct retro_game_info* game)
      Config::SetBase(Config::MAIN_GBA_ROM_PATHS[Config::GBPLAYER_GBA_INDEX], std::string{});
    }
  
@@ -7101,7 +8015,7 @@ index 6cee24f86a..047fa1553c 100644
  #endif
  
    Discord::SetDiscordPresenceEnabled(false);
-@@ -388,7 +408,7 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -388,7 +409,7 @@ bool retro_load_game(const struct retro_game_info* game)
              core::CPU_CORE,
              static_cast<int>(PowerPC::DefaultCPUCore()))));
  
@@ -7110,7 +8024,7 @@ index 6cee24f86a..047fa1553c 100644
    Config::SetBase(Config::MAIN_FASTMEM, false);
    Config::SetBase(Config::MAIN_FASTMEM_ARENA, false);
  #else
-@@ -404,8 +424,19 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -404,8 +425,19 @@ bool retro_load_game(const struct retro_game_info* game)
                       Libretro::GetOption<bool>(audio::DSP_HLE, /*def=*/true));
  
    // dual core (true) or single core (false)
@@ -7130,7 +8044,7 @@ index 6cee24f86a..047fa1553c 100644
  
    // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
    Config::SetBase(Config::MAIN_SYNC_GPU,
-@@ -565,6 +596,10 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -565,6 +597,10 @@ bool retro_load_game(const struct retro_game_info* game)
                        gfx_enhancements::GFX_ENHANCE_OUTPUT_RESAMPLING,
                          static_cast<int>(OutputResamplingMode::Default))));
  
@@ -7141,7 +8055,26 @@ index 6cee24f86a..047fa1553c 100644
    Config::SetBase(Config::GFX_ENHANCE_FORCE_TRUE_COLOR,
                            Libretro::GetOption<bool>(gfx_enhancements::FORCE_TRUE_COLOR,
                                                      /*def=*/true));
-@@ -872,9 +907,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
+@@ -785,6 +821,18 @@ bool retro_load_game(const struct retro_game_info* game)
+ 
+   const bool disc_based_games_boot_to_wii_menu = Libretro::GetOption<bool>(Libretro::Options::core::DISC_BASED_GAMES_BOOT_TO_WII_MENU, false);
+   std::unique_ptr<BootParameters> boot_params = BootParameters::GenerateFromFile(normalized_game_paths);
++#ifdef __EMSCRIPTEN__
++  // AOT (docs/aot.md): the main program's header, and whether to prepare it
++  // once it runs (the core option; DOLPHIN_AOT=0/1 overrides it).
++  if (!normalized_game_paths.empty())
++  {
++    WasmAotSetGame(normalized_game_paths[0]);
++    const int aot_flag = WebGLDebugFlag("DOLPHIN_AOT", -1);
++    if (aot_flag == 1 ||
++        (aot_flag < 0 && Libretro::GetOption<std::string>(Libretro::Options::core::AOT, "disabled") == "enabled"))
++      WasmAotRequest();
++  }
++#endif
+ 
+   if (disc_based_games_boot_to_wii_menu)
+   {
+@@ -872,9 +920,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
    return retro_load_game(gc_slot);
  }
  
@@ -7177,10 +8110,33 @@ index 159e6a622e..d86c005ebc 100644
    Input.cpp
    Log.cpp
 diff --git a/Source/Core/DolphinLibretro/Common/Options.cpp b/Source/Core/DolphinLibretro/Common/Options.cpp
-index c462af679d..055ae9dba1 100644
+index c462af679d..0e5fcc5b47 100644
 --- a/Source/Core/DolphinLibretro/Common/Options.cpp
 +++ b/Source/Core/DolphinLibretro/Common/Options.cpp
-@@ -757,6 +757,21 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -131,6 +131,22 @@ static struct retro_core_option_v2_definition option_defs[] = {
+     },
+     CPU_CORE_DEFAULT
+   },
++  {
++    // Prepare the game's main program ahead of time: whole functions compiled
++    // as one WebAssembly function each, at boot (docs/aot.md in gc-core).
++    Libretro::Options::core::AOT,
++    "Core > Optimize Game Code",
++    "Optimize Game Code",
++    "Compile the game's main program ahead of time at boot (WebAssembly builds).",
++    nullptr,
++    CATEGORY_CORE,
++    {
++      { "disabled", nullptr },
++      { "enabled",  nullptr },
++      { nullptr, nullptr }
++    },
++    "disabled"
++  },
+   {
+     Libretro::Options::core::CPU_CLOCK_RATE,
+     "Core > CPU Clock Rate",
+@@ -757,6 +773,21 @@ static struct retro_core_option_v2_definition option_defs[] = {
      },
      "enabled"
    },
@@ -7202,7 +8158,7 @@ index c462af679d..055ae9dba1 100644
    {
      Libretro::Options::sysconf::WIIMOTE_CONTINUOUS_SCANNING,
      "System Configuration > Wiimote Continuous Scanning",
-@@ -1180,6 +1195,23 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -1180,6 +1211,23 @@ static struct retro_core_option_v2_definition option_defs[] = {
      },
      "0"
    },
@@ -7226,7 +8182,7 @@ index c462af679d..055ae9dba1 100644
    {
      Libretro::Options::gfx_enhancements::FORCE_TRUE_COLOR,
      "Graphics > Enhancements > Force True Color",
-@@ -1517,10 +1549,11 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -1517,10 +1565,11 @@ static struct retro_core_option_v2_definition option_defs[] = {
      Libretro::Options::wiimote::DEFAULT_DEVICE,
      "WiiMote > Device",
      "Device",
@@ -7239,7 +8195,7 @@ index c462af679d..055ae9dba1 100644
        { "frontend",               "Set per port" },
        { "upright",                "WiiMote (upright)" },
        { "sideways",               "WiiMote (sideways)" },
-@@ -1536,7 +1569,7 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -1536,7 +1585,7 @@ static struct retro_core_option_v2_definition option_defs[] = {
        { "gamecube",               "GameCube Controller" },
        { nullptr, nullptr }
      },
@@ -7248,7 +8204,7 @@ index c462af679d..055ae9dba1 100644
    },
    {
      Libretro::Options::wiimote::HOTKEY_SIDEWAYS_TOGGLE,
-@@ -2288,8 +2321,14 @@ void CheckForUpdatedVariables()
+@@ -2288,8 +2337,14 @@ void CheckForUpdatedVariables()
          entry.has_bool = true;
        }
  
@@ -7265,10 +8221,18 @@ index c462af679d..055ae9dba1 100644
    }
  }
 diff --git a/Source/Core/DolphinLibretro/Common/Options.h b/Source/Core/DolphinLibretro/Common/Options.h
-index 8793e14232..c05923db97 100644
+index 8793e14232..a0270549fd 100644
 --- a/Source/Core/DolphinLibretro/Common/Options.h
 +++ b/Source/Core/DolphinLibretro/Common/Options.h
-@@ -233,6 +233,7 @@ namespace sysconf {
+@@ -178,6 +178,7 @@ namespace core {
+   constexpr const char MAIN_MMU[] = "dolphin_main_mmu";
+   constexpr const char RUSH_FRAME_PRESENTATION[] = "dolphin_rush_presentation";
+   constexpr const char SMOOTH_EARLY_PRESENTATION[] = "dolphin_early_presentation";
++  constexpr const char AOT[] = "dolphin_aot";
+ }  // namespace core
+ 
+ // ======================================================
+@@ -233,6 +234,7 @@ namespace sysconf {
    constexpr const char PAL60[] = "dolphin_pal60";
    constexpr const char SENSOR_BAR_POSITION[] = "dolphin_sensor_bar_position";
    constexpr const char ENABLE_RUMBLE[] = "dolphin_enable_rumble";
@@ -7276,7 +8240,7 @@ index 8793e14232..c05923db97 100644
    constexpr const char WIIMOTE_CONTINUOUS_SCANNING[] = "dolphin_wiimote_continuous_scanning";
    constexpr const char ALT_GC_PORTS_ON_WII[] = "dolphin_alt_gc_ports_on_wii";
    constexpr const char WII_SPEAK_ENABLE[] = "dolphin_wiispeak_enable";
-@@ -278,6 +279,7 @@ namespace gfx_enhancements {
+@@ -278,6 +280,7 @@ namespace gfx_enhancements {
    constexpr const char CACHE_CUSTOM_TEXTURES[] = "dolphin_cache_custom_textures";
    constexpr const char GFX_ENHANCE_OUTPUT_RESAMPLING[] = "dolphin_enhance_output_resampling";
    constexpr const char FORCE_TRUE_COLOR[] = "dolphin_force_true_color";
