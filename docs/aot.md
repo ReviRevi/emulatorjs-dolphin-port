@@ -230,3 +230,7 @@ Also in that trace: no compile pauses, no unusual threads; the CPU thread is
 waits for it). The short slowdowns the user sees are likely the dynamic clock's
 trial step-downs (DOLPHIN_DYNAMIC_CLOCK_LOG=1 shows them;
 DOLPHIN_DYNAMIC_CLOCK=0 turns it off).
+
+Budget default now 512 MB (the user's call): Twilight Princess's whole main
+program needs roughly 350-400 MB at today's code size. Most-called-first
+stays as the safety net for bigger programs.

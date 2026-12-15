@@ -2374,7 +2374,7 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..cfd9b2a57f
+index 0000000000..77e2ac4274
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 @@ -0,0 +1,5286 @@
@@ -7115,7 +7115,7 @@ index 0000000000..cfd9b2a57f
 +  s_aot_requested = false;
 +  if (!s_aot_dol || dolphin_wasm_jit_mode() <= 0)
 +    return;
-+  s_aot_main_budget = size_t(std::max(WebGLDebugFlag("DOLPHIN_AOT_BUDGET_MB", 256), 1)) << 20;
++  s_aot_main_budget = size_t(std::max(WebGLDebugFlag("DOLPHIN_AOT_BUDGET_MB", 512), 1)) << 20;
 +  s_aot_module_budget =
 +      size_t(std::max(WebGLDebugFlag("DOLPHIN_AOT_MODULE_BUDGET_MB", 128), 0)) << 20;
 +  s_aot_modules.clear();
