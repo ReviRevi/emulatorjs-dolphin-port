@@ -128,3 +128,40 @@ option "Optimize Game Code"; `DOLPHIN_AOT_DEBUG=1` logs every function's
 size. The console prints `[aot] main program: …` at boot and `[aot] prepared
 N functions (…) in … s` when done; `EJS_emulator.Module.aotStats` has the
 numbers.
+
+## Modules, budget (2026-12-14)
+
+First Twilight Princess run (desktop, 16 threads): `prepared 4032 functions
+(41234 blocks, 96.0 MB of WebAssembly, 124914 internal jumps) in 1.8 s`: it
+works, but stopped at the 96 MB budget partway through the main program,
+and no visible fps change. 256 MB ran fine, so that's the default now
+(`DOLPHIN_AOT_BUDGET_MB`). Code size is ~2.3 KB of wasm per block, about 10x
+the block JIT's; shrinking it is still open.
+
+**Modules (RELs).** Much of TP's game logic is in modules loaded from the
+disc after boot. The core now watches the OS module list (OSModuleInfo, head
+at 0x800030C8) every ~250 ms once the main program is prepared. A listed
+module whose section table holds addresses (OSLink has linked it), unchanged
+on two scans in a row (its relocations are done by then), has its code
+sections (bit 0 of a section's offset) compiled like the main program: same
+function finding, blocks and calls. Modules share a separate budget on top
+(`DOLPHIN_AOT_MODULE_BUDGET_MB`, default 128; installed AOT code is counted
+live, so code that dissolves gives its bytes back). `DOLPHIN_AOT_MODULES=0`
+turns it off. Each one logs `[aot] module <id> (0x…): N functions, K KB in
+T ms`; totals in `Module.aotStats.modules`.
+
+**Going round again.** Every dissolved function (its code patched, e.g. by
+linking another module that calls into it, or the memory reused, or every
+one when a save state loads and the JIT cache clears) marks its address
+range. The next scan sends the module (or the main program) owning that range
+round again, compiling only the functions that aren't compiled any more; at
+most 16 times per module while it stays loaded. After a save state loads, the
+main program is compiled again with the progress note shown again.
+
+**reltest** (test-content/reltest): code in the data section (so only the
+module scan can compile it), registered in the module list the way OSLink
+does; each epoch does the same work, patching one instruction halfway and
+back, and every 4th epoch unlinks the module for a while. Checksum `fa10
+1319` with AOT off and on, 0 epochs differing; the module is compiled
+within ~250 ms and only the patched function each time after. The other six
+programs keep their checksums.
