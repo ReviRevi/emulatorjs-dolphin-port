@@ -8735,7 +8735,7 @@ index 56b35c4312..cf40c73e54 100644
  void Host_Message(HostMessageID id)
  {
 diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
-index 4ced7bf525..5ecc872776 100644
+index 4ced7bf525..7c8087d0c9 100644
 --- a/Source/Core/DolphinLibretro/Input.cpp
 +++ b/Source/Core/DolphinLibretro/Input.cpp
 @@ -19,6 +19,7 @@
@@ -8760,12 +8760,12 @@ index 4ced7bf525..5ecc872776 100644
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down"},
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right"},
 -    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1"},
--    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "2"},
-+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "2"},
-+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "1"},
-+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "1"},
-     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "A"},
+     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "2"},
+-    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "A"},
 -    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "B"},
++    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1"},
++    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "1"},
++    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "A"},
 +    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "B"},
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Shake Wiimote"},
 +    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Shake Wiimote"},
@@ -8797,7 +8797,7 @@ index 4ced7bf525..5ecc872776 100644
    };
  
    if (Core::System::GetInstance().IsWii() && !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
-@@ -1218,6 +1231,106 @@ void retro_set_input_state(retro_input_state_t cb)
+@@ -1218,6 +1231,107 @@ void retro_set_input_state(retro_input_state_t cb)
    Libretro::Input::input_cb = cb;
  }
  
@@ -8826,6 +8826,7 @@ index 4ced7bf525..5ecc872776 100644
 +      {"SSQ", RETRO_DEVICE_WIIMOTE_SW},  // Mario Party 9
 +      {"R7P", RETRO_DEVICE_WIIMOTE_SW},  // Punch-Out!!
 +      {"REX", RETRO_DEVICE_WIIMOTE_SW},  // Excite Truck
++      {"ST7", RETRO_DEVICE_WIIMOTE_SW},  // Fortune Street / Boom Street / Itadaki Street Wii
 +      // GameCube controller (supported by the game, and closest to a gamepad)
 +      {"RMC", RETRO_DEVICE_GC_ON_WII},  // Mario Kart Wii
 +      {"RSB", RETRO_DEVICE_GC_ON_WII},  // Super Smash Bros. Brawl
@@ -8904,7 +8905,7 @@ index 4ced7bf525..5ecc872776 100644
  /// The device the Wiimote device option puts on a Wii port, or the frontend's
  /// choice when the option leaves it to each port.
  static unsigned wii_port_device(unsigned device, bool altGCPorts)
-@@ -1240,6 +1353,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
+@@ -1240,6 +1354,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
    const std::string choice =
        Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::DEFAULT_DEVICE);
  
@@ -8917,7 +8918,7 @@ index 4ced7bf525..5ecc872776 100644
    for (const auto& [name, id] : devices)
    {
      // With the alternative GC ports, GameCube controllers have ports 5-8 to themselves.
-@@ -1259,6 +1378,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
+@@ -1259,6 +1379,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
      return;
  
    Libretro::Input::frontend_types[port] = device;
@@ -8926,7 +8927,7 @@ index 4ced7bf525..5ecc872776 100644
    if (system.IsWii() && port < 4 && device != RETRO_DEVICE_NONE &&
        !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
      device = wii_port_device(device, altGCPorts);
-@@ -1479,6 +1600,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1479,6 +1601,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
  
    Core::System& system = Core::System::GetInstance();
  
@@ -8963,7 +8964,7 @@ index 4ced7bf525..5ecc872776 100644
    Config::SetBaseOrCurrent(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port),
      system.IsTriforce() ? SerialInterface::SIDEVICE_AM_BASEBOARD : SerialInterface::SIDEVICE_GC_CONTROLLER);
    si.ChangeDevice(Config::Get(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port)), port > 3 ? port - 4 : port);
-@@ -1517,16 +1668,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1517,16 +1669,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
    gcMainStick->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
    gcCStick->SetControlExpression(0, "`" + devAnalog + ":Y1-`");     // Up
    gcCStick->SetControlExpression(1, "`" + devAnalog + ":Y1+`");     // Down
@@ -8992,7 +8993,7 @@ index 4ced7bf525..5ecc872776 100644
    gcTriggers->SetControlExpression(2,
                                     "`" + devAnalog + ":Trigger0+`|L3");  // L-trigger Soft Press
    gcTriggers->SetControlExpression(3,
-@@ -1754,10 +1911,13 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1754,10 +1912,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
        }
        else
        {
@@ -9000,17 +9001,20 @@ index 4ced7bf525..5ecc872776 100644
 -        wmButtons->SetControlExpression(1, "Y");  // B
 -        wmButtons->SetControlExpression(2, "B");  // 1
 -        wmButtons->SetControlExpression(3, "A");  // 2
-+        // Sideways, laid out for a modern gamepad: 2 (jump in most sideways
-+        // games) on the bottom face button, 1 (run / attack) on the left and
-+        // right ones, A on top, B on the left shoulder.
-+        wmButtons->SetControlExpression(0, "X");    // A
++        // Sideways, laid out for a modern gamepad: 2 (jump, or confirm in
++        // menus, in most sideways games) on the bottom face button, 1 (run /
++        // attack / back) on the right and left ones, A on top, B on the left
++        // shoulder. By button name, as the arcade's EmulatorJS maps a pad
++        // (Xbox A -> RetroPad A, the bottom button; B right, X left, Y top),
++        // not by RetroPad position.
++        wmButtons->SetControlExpression(0, "Y");    // A
 +        wmButtons->SetControlExpression(1, "L");    // B
-+        wmButtons->SetControlExpression(2, "Y|A");  // 1
-+        wmButtons->SetControlExpression(3, "B");    // 2
++        wmButtons->SetControlExpression(2, "B|X");  // 1
++        wmButtons->SetControlExpression(3, "A");    // 2
        }
  
        if (dsu_enabled)
-@@ -1854,20 +2014,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1854,20 +2018,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
            if (wmAccelOff) wmAccelOff->SetControlExpression(i, "");
            if (wmGyroOff) wmGyroOff->SetControlExpression(i, "");
          }
@@ -9062,7 +9066,7 @@ index 4ced7bf525..5ecc872776 100644
  
      f.irModifier = true;
      f.swingModifier = true;
-@@ -1877,9 +2060,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1877,9 +2064,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
      f.irPassthrough = true;
      Libretro::Input::UpdateWiimoteMappings(f, port, device);
  
