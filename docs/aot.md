@@ -165,3 +165,41 @@ back, and every 4th epoch unlinks the module for a while. Checksum `fa10
 1319` with AOT off and on, 0 epochs differing; the module is compiled
 within ~250 ms and only the patched function each time after. The other six
 programs keep their checksums.
+
+## Finding every function (2026-12-15)
+
+User traces (7.1 build: modules, 256 MB), CPU thread's busy time:
+
+| | Ordon before | Ordon now | Outset before | Outset now |
+|---|---|---|---|---|
+| optimized, main program | - | 54.0% | - | 42.7% |
+| optimized, modules | - | 4.8% | - | 6.8% |
+| JIT, main program | 76.3% | 33.2% | 83.8% | 26.7% |
+| JIT, modules | 6.5% | 0.1% | 6.8% | 15.6% |
+| dispatcher | 13.3% | 5.9% | ~9% | 5.6% |
+
+The old Ordon trace's CPU thread waited 36% of the time (clock lowered by the
+downclocker); the new one 2% (clock at 100%, which the user noticed).
+Nearly all the main-program JIT time was in functions the first pass never
+found (no aot_ start inside them; e.g. J3DAnmTransformFull::getTransform,
+J3DGDSetGenMode, J2DPrint::parse): reached only through pointers (virtual
+methods) and/or without a stack frame. The old compile loop did carry on past
+a function's last block into what followed, which is how the test programs'
+pointer-only functions were covered, but that stopped at padding and at the
+block cap.
+
+Now (`DOLPHIN_AOT_GAPS=0` turns it off): past the last instruction a function
+reaches, the next code that follows a return, padding, or a branch that
+doesn't jump forward over it starts a function, which is checked the same
+way (a run of them is found one after another). Not after bctr or a forward
+branch: a switch's jump table lands on its cases there. Each function found
+this way joins the group of the first-pass function before it (up to about
+half the block cap), compiled as one wasm function: separate wasm functions
+made transbench (64 leaf functions called through a table) 25% slower, since
+a call between wasm functions costs more than those functions; in a group
+those calls are jumps. The console says `[aot] N functions found (M of them
+past another function's end), in G groups`.
+
+test-content/ptrtest: six leaf functions reached only through a pointer
+table: all found, checksum `8aef 1004` off and on. All other programs keep
+their checksums; transbench the same speed with the pass on or off.

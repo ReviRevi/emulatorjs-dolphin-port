@@ -2374,10 +2374,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..2753e6eded
+index 0000000000..c7a7bdb7f6
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5173 @@
+@@ -0,0 +1,5265 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7275,13 +7275,166 @@ index 0000000000..2753e6eded
 +      prev = inst.hex;
 +    }
 +  }
++
++  // The code reachable from a function's start inside [lo0, hi0): its block
++  // leaders (the start, every branch target inside the function, and every
++  // instruction after a branch), and the end of the last instruction reached.
++  constexpr size_t MAX_BLOCKS = 1024, MAX_SPAN = 1 << 16;  // per function: blocks, instructions
++  const bool cond_continue = WebGLDebugFlag("DOLPHIN_AOT_CC", 1) != 0;
++  auto walk = [&](u32 lo0, u32 hi0, std::set<u32>& leaders) -> u32 {
++    u32 end = lo0;
++    leaders = {lo0};
++    std::vector<u32> work{lo0};
++    auto lead = [&](u32 t) {
++      if (t >= lo0 && t < hi0 && !(t & 3) && leaders.insert(t).second)
++        work.push_back(t);
++    };
++    while (!work.empty() && leaders.size() < MAX_BLOCKS)
++    {
++      u32 a = work.back();
++      work.pop_back();
++      for (; a < hi0; a += 4)
++      {
++        const UGeckoInstruction i{read(a)};
++        if (i.hex == 0)
++          break;  // padding or data, not code
++        end = std::max(end, a + 4);
++        if (i.OPCD == 18)
++        {
++          if (!i.AA)
++            lead(a + static_cast<u32>(SignExt26(i.LI << 2)));
++          if (i.LK)
++            lead(a + 4);
++          break;
++        }
++        // BO with both "ignore CR" and "don't decrement" bits: always taken.
++        const bool always = (i.BO & 0x14) == 0x14;
++        if (i.OPCD == 16)
++        {
++          lead((i.AA ? 0 : a) + static_cast<u32>(SignExt16(s16(i.BD << 2))));
++          if (i.LK || always || !cond_continue)
++          {
++            lead(a + 4);
++            break;
++          }
++          continue;  // conditional: the fall-through stays in this block
++        }
++        if (i.OPCD == 19 && (i.SUBOP10 == 16 || i.SUBOP10 == 528 || i.SUBOP10 == 50))
++        {
++          // blr/bctr (and their conditional / linking forms): after a call
++          // or a conditional one, the next instruction runs too; rfi ends it.
++          if (i.SUBOP10 != 50 && (i.LK || !always))
++          {
++            if (i.LK || !cond_continue)
++            {
++              lead(a + 4);
++              break;
++            }
++            continue;
++          }
++          break;
++        }
++      }
++    }
++    return end;
++  };
++
++  // 1b. Functions nothing calls directly and that set up no stack frame (virtual
++  //     methods and callbacks, reached through pointers; small leaf functions):
++  //     past the last instruction a function reaches, the next code that follows
++  //     a return or an unconditional branch starts a function of its own. Only
++  //     after the end: gaps inside a function are usually its switch cases
++  //     (reached through jump tables), which must stay with it.
++  size_t found_late = 0;
++  const std::set<u32> primary = starts;  // found by the first pass
++  if (WebGLDebugFlag("DOLPHIN_AOT_GAPS", 1) != 0)
++  {
++    std::vector<u32> todo(starts.begin(), starts.end());
++    std::set<u32> leaders;
++    while (!todo.empty() && starts.size() < 200000)
++    {
++      const u32 lo0 = todo.back();
++      todo.pop_back();
++      const auto* sec = section_of(lo0);
++      if (!sec)
++        continue;
++      u32 hi0 = sec->first + sec->second;
++      if (const auto nx = starts.upper_bound(lo0); nx != starts.end() && *nx < hi0)
++        hi0 = *nx;
++      u32 u = walk(lo0, hi0, leaders);
++      while (u < hi0 && read(u) == 0)
++        u += 4;
++      if (u >= hi0 || u < 4)
++        continue;
++      // What comes before it must end a function: a return, padding, or a
++      // branch that doesn't jump forward over it (a tail call, or a loop
++      // back). Not bctr, nor a branch past it: a switch's jump table lands on
++      // its cases there, and a case jumps forward to where the cases join.
++      const u32 pa = u - 4;
++      const UGeckoInstruction p{read(pa)};
++      bool ended = p.hex == 0 || p.hex == 0x4e800020 /* blr */ || p.hex == 0x4c000064 /* rfi */;
++      if (p.OPCD == 18 && !p.LK)
++      {
++        const u32 t = p.AA ? static_cast<u32>(SignExt26(p.LI << 2))
++                           : pa + static_cast<u32>(SignExt26(p.LI << 2));
++        ended = !(t >= u && t < hi0);
++      }
++      if (ended && starts.insert(u).second)
++      {
++        found_late++;
++        todo.push_back(u);
++      }
++    }
++  }
 +  const std::vector<u32> sv(starts.begin(), starts.end());
++
++  // Groups, each compiled as one wasm function: a function the first pass
++  // found, with the ones found past its end after it (until the next one the
++  // first pass found, the section's end, or about half the block cap). Small
++  // functions reached through pointers are often called from right around
++  // them; inside one wasm function those calls are plain jumps, much cheaper
++  // than calls between wasm functions.
++  struct AotRange
++  {
++    u32 lo, hi;
++    std::vector<u32> leaders;
++  };
++  std::vector<AotRange> groups;
++  {
++    std::set<u32> leaders;
++    size_t count = 0;
++    const std::pair<u32, u32>* gsec = nullptr;
++    for (size_t k = 0; k < sv.size(); k++)
++    {
++      const u32 lo0 = sv[k];
++      const auto* sec = section_of(lo0);
++      if (!sec)
++        continue;
++      u32 hi0 = sec->first + sec->second;
++      if (k + 1 < sv.size() && sv[k + 1] < hi0)
++        hi0 = sv[k + 1];
++      walk(lo0, hi0, leaders);
++      if (groups.empty() || primary.count(lo0) || sec != gsec ||
++          count + leaders.size() > MAX_BLOCKS / 2)
++      {
++        groups.push_back({lo0, hi0, {}});
++        count = 0;
++        gsec = sec;
++      }
++      AotRange& g = groups.back();
++      g.hi = hi0;
++      g.leaders.insert(g.leaders.end(), leaders.begin(), leaders.end());
++      count += leaders.size();
++    }
++  }
++  if (main)
++    printf("[aot] %zu functions found (%zu of them past another function's end), in %zu groups\n",
++           sv.size(), found_late, groups.size());
 +
 +  // 2-3. Each function: its blocks (worklist over direct branch targets,
 +  //      fall-throughs and return points inside it), then compiled as one
 +  //      function, many per module.
 +  const bool pin = WebGLDebugFlag("DOLPHIN_AOT_PIN", 1) != 0;
-+  constexpr size_t MAX_BLOCKS = 1024, MAX_SPAN = 1 << 16;  // per function: blocks, instructions
 +  int functions = 0, blocks = 0, skipped = 0;
 +  double bytes = 0;
 +  const u32 jumps0 = s_aot_jump_sites;
@@ -7355,12 +7508,9 @@ index 0000000000..2753e6eded
 +    s_exit_epoch++;
 +  };
 +
-+  for (size_t fi = 0; fi < sv.size() && s_aot_live + batch_bytes < limit; fi++)
++  for (size_t fi = 0; fi < groups.size() && s_aot_live + batch_bytes < limit; fi++)
 +  {
-+    const u32 lo0 = sv[fi];
-+    const auto* sec = section_of(lo0);
-+    if (!sec)
-+      continue;
++    const u32 lo0 = groups[fi].lo;
 +    // Compiled already (a module or the main program going round again).
 +    if (const JitBlock* b0 = m_block_cache.GetBlockFromStartAddress(lo0, m_ppc_state.feature_flags);
 +        b0 && b0->normalEntry &&
@@ -7368,66 +7518,8 @@ index 0000000000..2753e6eded
 +        s_aot_member.count(
 +            reinterpret_cast<const WasmEntryOperands*>(b0->normalEntry + sizeof(AnyCallback))))
 +      continue;
-+    u32 hi0 = sec->first + sec->second;
-+    if (fi + 1 < sv.size() && sv[fi + 1] < hi0)
-+      hi0 = sv[fi + 1];
-+
-+    // Leaders, from the decoded instructions: the start, every branch target
-+    // inside the function, and every instruction after a branch, for the
-+    // code reachable from the start.
-+    const bool cond_continue = WebGLDebugFlag("DOLPHIN_AOT_CC", 1) != 0;
-+    std::set<u32> leaders{lo0};
-+    std::vector<u32> work{lo0};
-+    auto lead = [&](u32 t) {
-+      if (t >= lo0 && t < hi0 && !(t & 3) && leaders.insert(t).second)
-+        work.push_back(t);
-+    };
-+    while (!work.empty() && leaders.size() < MAX_BLOCKS)
-+    {
-+      u32 a = work.back();
-+      work.pop_back();
-+      for (; a < hi0; a += 4)
-+      {
-+        const UGeckoInstruction i{read(a)};
-+        if (i.hex == 0)
-+          break;  // padding or data, not code
-+        if (i.OPCD == 18)
-+        {
-+          if (!i.AA)
-+            lead(a + static_cast<u32>(SignExt26(i.LI << 2)));
-+          if (i.LK)
-+            lead(a + 4);
-+          break;
-+        }
-+        // BO with both "ignore CR" and "don't decrement" bits: always taken.
-+        const bool always = (i.BO & 0x14) == 0x14;
-+        if (i.OPCD == 16)
-+        {
-+          lead((i.AA ? 0 : a) + static_cast<u32>(SignExt16(s16(i.BD << 2))));
-+          if (i.LK || always || !cond_continue)
-+          {
-+            lead(a + 4);
-+            break;
-+          }
-+          continue;  // conditional: the fall-through stays in this block
-+        }
-+        if (i.OPCD == 19 && (i.SUBOP10 == 16 || i.SUBOP10 == 528 || i.SUBOP10 == 50))
-+        {
-+          // blr/bctr (and their conditional / linking forms): after a call
-+          // or a conditional one, the next instruction runs too; rfi ends it.
-+          if (i.SUBOP10 != 50 && (i.LK || !always))
-+          {
-+            if (i.LK || !cond_continue)
-+            {
-+              lead(a + 4);
-+              break;
-+            }
-+            continue;
-+          }
-+          break;
-+        }
-+      }
-+    }
++    const u32 hi0 = groups[fi].hi;
++    std::set<u32> leaders(groups[fi].leaders.begin(), groups[fi].leaders.end());
 +    // Basic blocks: each leader up to the next one. If the analyzer stops a
 +    // block earlier (an instruction that ends blocks), where it stopped is a
 +    // leader too.
@@ -7504,13 +7596,13 @@ index 0000000000..2753e6eded
 +    if (batch.size() >= 32 || batch_bytes >= (4u << 20))
 +      install_batch();
 +    if (main && fi % 256 == 0)
-+      dolphin_aot_report(0, static_cast<int>(fi), static_cast<int>(sv.size()),
++      dolphin_aot_report(0, static_cast<int>(fi), static_cast<int>(groups.size()),
 +                         emscripten_get_now() - t0, functions, blocks, bytes,
 +                         static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +  }
 +  install_batch();
 +  if (main)
-+    dolphin_aot_report(1, static_cast<int>(sv.size()), static_cast<int>(sv.size()),
++    dolphin_aot_report(1, static_cast<int>(groups.size()), static_cast<int>(groups.size()),
 +                       emscripten_get_now() - t0, functions, blocks, bytes,
 +                       static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +  else if (functions || skipped)
