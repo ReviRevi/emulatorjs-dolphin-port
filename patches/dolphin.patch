@@ -2374,10 +2374,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..c7a7bdb7f6
+index 0000000000..cfd9b2a57f
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5265 @@
+@@ -0,0 +1,5286 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7255,6 +7255,7 @@ index 0000000000..c7a7bdb7f6
 +  // 1. Function starts: the entry point, every bl target in the code, and
 +  //    stack-frame prologues (stwu r1,-N(r1)) right after a blr.
 +  std::set<u32> starts;
++  std::unordered_map<u32, u32> callers;  // call sites (bl) per function start
 +  if (entry && section_of(entry))
 +    starts.insert(entry);
 +  for (const auto& [addr, size] : text)
@@ -7268,7 +7269,10 @@ index 0000000000..c7a7bdb7f6
 +      {
 +        const u32 t = a + static_cast<u32>(SignExt26(inst.LI << 2));
 +        if (section_of(t))
++        {
 +          starts.insert(t);
++          callers[t]++;
++        }
 +      }
 +      if ((inst.hex >> 16) == 0x9421 && (inst.hex & 0x8000) && prev == 0x4e800020)
 +        starts.insert(a);
@@ -7398,6 +7402,7 @@ index 0000000000..c7a7bdb7f6
 +  {
 +    u32 lo, hi;
 +    std::vector<u32> leaders;
++    u64 callers = 0;  // call sites into its functions
 +  };
 +  std::vector<AotRange> groups;
 +  {
@@ -7424,9 +7429,21 @@ index 0000000000..c7a7bdb7f6
 +      AotRange& g = groups.back();
 +      g.hi = hi0;
 +      g.leaders.insert(g.leaders.end(), leaders.begin(), leaders.end());
++      if (const auto c = callers.find(lo0); c != callers.end())
++        g.callers += c->second;
 +      count += leaders.size();
 +    }
 +  }
++  // Most-called first: if the budget runs out, what's left is code called from
++  // few places, not whatever comes last in memory (the libraries are linked at
++  // the end of a game's program, and they're the hottest code in any scene).
++  // The entry point's group goes first.
++  for (AotRange& g : groups)
++    if (entry >= g.lo && entry < g.hi)
++      g.callers = ~u64{0};
++  if (WebGLDebugFlag("DOLPHIN_AOT_ORDER", 1) != 0)
++    std::stable_sort(groups.begin(), groups.end(),
++                     [](const AotRange& a, const AotRange& b) { return a.callers > b.callers; });
 +  if (main)
 +    printf("[aot] %zu functions found (%zu of them past another function's end), in %zu groups\n",
 +           sv.size(), found_late, groups.size());
@@ -7601,6 +7618,10 @@ index 0000000000..c7a7bdb7f6
 +                         static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +  }
 +  install_batch();
++  if (main && s_aot_live + batch_bytes >= limit)
++    printf("[aot] budget of %zu MB reached; the least-called code stays with the block JIT "
++           "(DOLPHIN_AOT_BUDGET_MB raises it)\n",
++           limit >> 20);
 +  if (main)
 +    dolphin_aot_report(1, static_cast<int>(groups.size()), static_cast<int>(groups.size()),
 +                       emscripten_get_now() - t0, functions, blocks, bytes,

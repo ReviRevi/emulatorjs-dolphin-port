@@ -203,3 +203,30 @@ past another function's end), in G groups`.
 test-content/ptrtest: six leaf functions reached only through a pointer
 table: all found, checksum `8aef 1004` off and on. All other programs keep
 their checksums; transbench the same speed with the pass on or off.
+
+## Correction: it was the budget; most-called first (2026-12-15)
+
+Ordon trace 20261215T113625 (the build above): optimized code covers the
+main program up to ~0x8028xxxx and nothing above it; 2571 of 2574 JIT blocks
+sit above the last optimized function (the previous trace: the same, cut at
+0x80297618). Functions are compiled in address order and the 256 MB budget
+ran out about three quarters through the program, before the libraries
+linked at its end (SDK, J3D, JSystem, MSL: PSMTXConcat, J3DLightObj::load,
+__save_gpr, ...), which are among the hottest code in every scene. The
+"never found" reading of the earlier traces was wrong: those functions were
+past the budget, not missed. (The pointer-only pass is still right, and makes
+a little more code, so the cut moved slightly lower.)
+
+Now groups are compiled most-called first: the scan counts the bl call sites
+into each function; a group's total decides its place (the entry point's
+group first). When the budget runs out, what's left is code called from few
+places. The console says so: `[aot] budget of N MB reached; ...`.
+`DOLPHIN_AOT_ORDER=0` compiles in address order again. Still to do: smaller
+code (~2.3 KB of wasm per block, ~10x the block JIT's), so the whole program
+fits.
+
+Also in that trace: no compile pauses, no unusual threads; the CPU thread is
+98% busy throughout (the page thread spins in emscripten_get_now while it
+waits for it). The short slowdowns the user sees are likely the dynamic clock's
+trial step-downs (DOLPHIN_DYNAMIC_CLOCK_LOG=1 shows them;
+DOLPHIN_DYNAMIC_CLOCK=0 turns it off).
