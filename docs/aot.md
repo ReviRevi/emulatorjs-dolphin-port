@@ -234,3 +234,22 @@ DOLPHIN_DYNAMIC_CLOCK=0 turns it off).
 Budget default now 512 MB (the user's call): Twilight Princess's whole main
 program needs roughly 350-400 MB at today's code size. Most-called-first
 stays as the safety net for bigger programs.
+
+## Quiet re-compiles; first compile after a short wait (2026-12-15)
+
+Ordon trace 20261215T120920 (512 MB, most-called first): 92.5% of the CPU
+thread's busy time in optimized code (main 84.0%, modules 8.5%), block JIT
+0.1%, dispatcher 4.0%. Fortune Street (Wii, 20261215T121635): 90% optimized,
+1.1% JIT, dispatcher ~4%, CPU thread 98% busy.
+
+- A game's cache invalidations (icbi over a few addresses) dissolve the
+  function there; the next scan compiles it again. Those rounds no longer
+  show the progress note: only the first compile, or a round of more than 64
+  groups (after a save state loads), does; the rest log `[aot] main program
+  again: N functions ...`. The main program has no limit on rounds any more
+  (it had 16, after which dissolved functions stayed on the block JIT);
+  modules keep theirs.
+- The first compile waits until the main program has run 3 s
+  (`DOLPHIN_AOT_DELAY_MS`), started over by a save state load (block cache
+  cleared): the arcade loads its resume point right after the start, which
+  threw the first compile away.

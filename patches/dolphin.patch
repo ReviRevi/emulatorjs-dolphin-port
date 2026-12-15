@@ -2011,7 +2011,7 @@ index e162b6e0b3..ed029525d7 100644
  #ifdef USE_RETRO_ACHIEVEMENTS
    AchievementManager::GetInstance().FilterApprovedPatches(s_on_frame, sconfig.GetGameID(),
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-index 3ec24a3016..2bc43a03f1 100644
+index 3ec24a3016..2022f4a36d 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 @@ -2,6 +2,13 @@
@@ -2113,7 +2113,7 @@ index 3ec24a3016..2bc43a03f1 100644
    auto& ppc_state = m_ppc_state;
    while (true)
    {
-@@ -97,6 +166,15 @@ void CachedInterpreter::Run()
+@@ -97,6 +166,18 @@ void CachedInterpreter::Run()
      // Start new timing slice
      // NOTE: Exceptions may change PC
      core_timing.Advance();
@@ -2122,14 +2122,17 @@ index 3ec24a3016..2bc43a03f1 100644
 +    WasmJitSliceTick();
 +    // AOT (docs/aot.md): prepare once requested and the game's code runs.
 +    if (WasmAotPending() && AotReady())
-+      AotPrepare();
++    {
++      if (AotSettled())
++        AotPrepare();
++    }
 +    else
 +      AotPoll();
 +#endif
  
      do
      {
-@@ -132,6 +210,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+@@ -132,6 +213,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
    return 0;
  }
  
@@ -2148,7 +2151,7 @@ index 3ec24a3016..2bc43a03f1 100644
  template <bool write_pc>
  s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
                                   const InterpretOperands& operands)
-@@ -354,6 +444,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -354,6 +447,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
    auto& cpu = m_system.GetCPU();
    auto& breakpoints = power_pc.GetBreakPoints();
  
@@ -2159,7 +2162,7 @@ index 3ec24a3016..2bc43a03f1 100644
    if (IsProfilingEnabled())
      Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
  
-@@ -409,7 +503,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -409,7 +506,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
        if (op.branchIsIdleLoop)
          Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
        if (op.canEndBlock)
@@ -2191,8 +2194,18 @@ index 3ec24a3016..2bc43a03f1 100644
      }
    }
    if (code_block.m_broken)
+@@ -451,6 +571,9 @@ std::size_t CachedInterpreter::DisassembleFarCode(const JitBlock& block, std::os
+ 
+ void CachedInterpreter::ClearCache()
+ {
++#ifdef __EMSCRIPTEN__
++  AotOnClear();
++#endif
+   m_block_cache.Clear();
+   m_block_cache.ClearRangesToFree();
+   ClearCodeSpace();
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
-index dd940e89a2..a55b713c8d 100644
+index dd940e89a2..ede904a64b 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
 @@ -4,6 +4,9 @@
@@ -2241,7 +2254,7 @@ index dd940e89a2..a55b713c8d 100644
    const char* GetName() const override { return "Cached Interpreter"; }
    const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
  
-@@ -72,6 +97,55 @@ private:
+@@ -72,6 +97,57 @@ private:
  
    void LogGeneratedCode() const;
  
@@ -2284,6 +2297,8 @@ index dd940e89a2..a55b713c8d 100644
 +  void AotCompile(const std::vector<std::pair<u32, u32>>& text, u32 entry, size_t limit,
 +                  bool main, u32 id, u32 where);
 +  void AotPoll();          // every slice: a module scan now and then
++  bool AotSettled();       // the game has run a few seconds since boot or a state load
++  static void AotOnClear();  // the block cache was cleared (a save state loaded, ...)
 +  void AotScanModules();
 +  static u32 s_aot_jump_sites;     // jumps between a function's blocks, as compiled
 +  // Compiled blocks waiting to be installed together as one module.
@@ -2297,7 +2312,7 @@ index dd940e89a2..a55b713c8d 100644
    struct StartProfiledBlockOperands;
    template <bool profiled>
    struct EndBlockOperands;
-@@ -81,6 +155,7 @@ private:
+@@ -81,6 +157,7 @@ private:
    struct WriteBrokenBlockNPCOperands;
    struct CheckHaltOperands;
    struct CheckIdleOperands;
@@ -2305,7 +2320,7 @@ index dd940e89a2..a55b713c8d 100644
  
    static s32 StartProfiledBlock(PowerPC::PowerPCState& ppc_state,
                                  const StartProfiledBlockOperands& operands);
-@@ -110,6 +185,11 @@ private:
+@@ -110,6 +187,11 @@ private:
    static s32 CheckBreakpoint(std::ostream& stream, const CheckHaltOperands& operands);
    static s32 CheckIdle(PowerPC::PowerPCState& ppc_state, const CheckIdleOperands& operands);
    static s32 CheckIdle(std::ostream& stream, const CheckIdleOperands& operands);
@@ -2317,7 +2332,7 @@ index dd940e89a2..a55b713c8d 100644
  
    Common::RangeSizeSet<u8*> m_free_ranges;
    CachedInterpreterBlockCache m_block_cache;
-@@ -135,6 +215,14 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
+@@ -135,6 +217,14 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
    JitBlock::ProfileData* profile_data;
  };
  
@@ -2332,7 +2347,7 @@ index dd940e89a2..a55b713c8d 100644
  struct CachedInterpreter::InterpretOperands
  {
    Interpreter& interpreter;
-@@ -174,3 +262,15 @@ struct CachedInterpreter::CheckIdleOperands
+@@ -174,3 +264,15 @@ struct CachedInterpreter::CheckIdleOperands
    CoreTiming::CoreTimingManager& core_timing;
    u32 idle_pc;
  };
@@ -2374,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..77e2ac4274
+index 0000000000..e9e7aa870b
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5286 @@
+@@ -0,0 +1,5326 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5672,6 +5687,8 @@ index 0000000000..77e2ac4274
 +bool s_aot_watch = false, s_aot_watch_modules = false;
 +u32 s_aot_poll_tick = 0;
 +double s_aot_next_scan = 0;
++double s_aot_ready_since = 0;  // when the main program was first seen running (0: not yet)
++bool s_aot_first = false;      // the first compile: always shows its progress
 +constexpr int AOT_MAX_REDO = 16;  // a module patched over and over stays with the block JIT
 +}  // namespace
 +bool CachedInterpreter::s_wasm_dry = false;
@@ -6889,7 +6906,7 @@ index 0000000000..77e2ac4274
 +    var t = Module['aotModules'] || (Module['aotModules'] = { compiled: 0, functions: 0, blocks: 0, wasmBytes: 0, ms: 0, skipped: 0 });
 +    t.compiled++; t.functions += a[4]; t.blocks += a[5]; t.wasmBytes += a[6]; t.ms += Math.round(a[3]); t.skipped += a[8];
 +    if (Module['aotStats']) Module['aotStats'].modules = t;
-+    console.log('[aot] module ' + a[1] + ' (0x' + (a[2] >>> 0).toString(16) + '): ' + a[4] + ' functions, ' +
++    console.log((a[2] === 0 ? '[aot] main program again' : '[aot] module ' + a[1] + ' (0x' + (a[2] >>> 0).toString(16) + ')') + ': ' + a[4] + ' functions, ' +
 +                (a[6] / 1024).toFixed(0) + ' KB in ' + Math.round(a[3]) + ' ms' + (a[8] ? ', skipped ' + a[8] : ''));
 +    if (typeof Module['onAotProgress'] === 'function')
 +      try { Module['onAotProgress']({ phase: 'module', id: a[1], functions: a[4], wasmBytes: a[6], ms: Math.round(a[3]), totals: t }); } catch (e) {}
@@ -7121,13 +7138,36 @@ index 0000000000..77e2ac4274
 +  s_aot_modules.clear();
 +  s_aot_dirty.clear();
 +  s_aot_watch = true;
++  s_aot_first = true;
 +  AotCompile(s_aot_dol->text, s_aot_dol->entry, s_aot_main_budget, true, 0, 0);
++  s_aot_first = false;
 +  AotModule& main = s_aot_modules[0];
 +  main.text = s_aot_dol->text;
 +  main.seen = 2;
 +  main.done = true;
 +  s_aot_watch_modules = WebGLDebugFlag("DOLPHIN_AOT_MODULES", 1) != 0;
 +  s_aot_next_scan = emscripten_get_now() + 250;
++}
++
++// The first compile waits until the game has run a few seconds: the arcade
++// loads its resume point right after the start, and loading a save state
++// clears every compiled block, so compiling before it would be thrown away.
++// A state loaded in the meantime starts the wait over.
++bool CachedInterpreter::AotSettled()
++{
++  if (++s_aot_poll_tick < 256)
++    return false;
++  s_aot_poll_tick = 0;
++  const double now = emscripten_get_now();
++  if (s_aot_ready_since == 0)
++    s_aot_ready_since = now;
++  static const int delay = std::max(WebGLDebugFlag("DOLPHIN_AOT_DELAY_MS", 3000), 0);
++  return now - s_aot_ready_since >= delay;
++}
++
++void CachedInterpreter::AotOnClear()
++{
++  s_aot_ready_since = 0;
 +}
 +
 +// Called every timing slice; about every 250 ms, a scan.
@@ -7210,7 +7250,9 @@ index 0000000000..77e2ac4274
 +  {
 +    for (auto& [key, mod] : s_aot_modules)
 +    {
-+      if (!mod.done || mod.redo >= AOT_MAX_REDO)
++      // The main program always goes round again; a module patched over and
++      // over stays with the block JIT after AOT_MAX_REDO rounds.
++      if (!mod.done || (key != 0 && mod.redo >= AOT_MAX_REDO))
 +        continue;
 +      for (const auto& [addr, size] : mod.text)
 +      {
@@ -7525,6 +7567,19 @@ index 0000000000..77e2ac4274
 +    s_exit_epoch++;
 +  };
 +
++  // Only a big round shows progress (the first one, or after a save state
++  // loaded); a few functions compiled again are quiet (reported like a module).
++  size_t pending = 0;
++  for (const AotRange& g : groups)
++  {
++    const JitBlock* b0 = m_block_cache.GetBlockFromStartAddress(g.lo, m_ppc_state.feature_flags);
++    if (!(b0 && b0->normalEntry &&
++          *reinterpret_cast<const AnyCallback*>(b0->normalEntry) == AnyCallbackCast(WasmEntry) &&
++          s_aot_member.count(
++              reinterpret_cast<const WasmEntryOperands*>(b0->normalEntry + sizeof(AnyCallback)))))
++      pending++;
++  }
++  const bool loud = main && (s_aot_first || pending > 64);
 +  for (size_t fi = 0; fi < groups.size() && s_aot_live + batch_bytes < limit; fi++)
 +  {
 +    const u32 lo0 = groups[fi].lo;
@@ -7612,7 +7667,7 @@ index 0000000000..77e2ac4274
 +    batch.push_back({std::move(members), std::move(code), lo, hi});
 +    if (batch.size() >= 32 || batch_bytes >= (4u << 20))
 +      install_batch();
-+    if (main && fi % 256 == 0)
++    if (loud && fi % 256 == 0)
 +      dolphin_aot_report(0, static_cast<int>(fi), static_cast<int>(groups.size()),
 +                         emscripten_get_now() - t0, functions, blocks, bytes,
 +                         static_cast<int>(s_aot_jump_sites - jumps0), skipped);
@@ -7622,12 +7677,12 @@ index 0000000000..77e2ac4274
 +    printf("[aot] budget of %zu MB reached; the least-called code stays with the block JIT "
 +           "(DOLPHIN_AOT_BUDGET_MB raises it)\n",
 +           limit >> 20);
-+  if (main)
++  if (loud)
 +    dolphin_aot_report(1, static_cast<int>(groups.size()), static_cast<int>(groups.size()),
 +                       emscripten_get_now() - t0, functions, blocks, bytes,
 +                       static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +  else if (functions || skipped)
-+    dolphin_aot_report(2, static_cast<int>(id), static_cast<int>(where),
++    dolphin_aot_report(2, static_cast<int>(id), static_cast<int>(main ? 0 : where),
 +                       emscripten_get_now() - t0, functions, blocks, bytes,
 +                       static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +}
