@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..e9e7aa870b
+index 0000000000..9ba03963d5
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5326 @@
+@@ -0,0 +1,5385 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5689,6 +5689,9 @@ index 0000000000..e9e7aa870b
 +double s_aot_next_scan = 0;
 +double s_aot_ready_since = 0;  // when the main program was first seen running (0: not yet)
 +bool s_aot_first = false;      // the first compile: always shows its progress
++u32 s_aot_stop = 0;            // where AotJit's block ends in its function (inlined code aside)
++u32 s_aot_inlined = 0;         // helper calls inlined (the analyzer skipped their returns)
++std::unordered_map<u32, u32> s_aot_helper_len;  // call target -> inlinable helper's length (0: not one)
 +constexpr int AOT_MAX_REDO = 16;  // a module patched over and over stays with the block JIT
 +}  // namespace
 +bool CachedInterpreter::s_wasm_dry = false;
@@ -7085,8 +7088,61 @@ index 0000000000..e9e7aa870b
 +  else
 +    analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
 +  analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
++  // Calls to the compiler's register save/restore helpers (__save_gpr,
++  // __restore_gpr, and the _fpr ones: a function stores or loads its
++  // non-volatile registers by calling into the middle of a run of
++  // stw/lwz/stfd/lfd rN, d(r11) ending in blr) are inlined: the call and its
++  // return become those few loads or stores, no call between wasm functions
++  // (which writes every register back and reloads them after).
++  static const bool inline_helpers = WebGLDebugFlag("DOLPHIN_AOT_INLINE", 1) != 0;
++  if (inline_helpers)
++  {
++    analyzer.SetCallFollowFilter([this](u32 target) -> u32 {
++      if (const auto it = s_aot_helper_len.find(target); it != s_aot_helper_len.end())
++        return it->second;
++      u32 len = 0;
++      int op = -1, reg = -1;
++      s32 off = 0;
++      for (u32 n = 0, a = target; n < 40; n++, a += 4)
++      {
++        const auto r = m_mmu.TryReadInstruction(a);
++        if (!r.valid)
++          break;
++        const UGeckoInstruction i{r.hex};
++        if (i.hex == 0x4e800020)  // blr
++        {
++          len = n > 0 ? n + 1 : 0;
++          break;
++        }
++        // stw 36, lwz 32, stfd 54, lfd 50; base r11; registers and offsets rising.
++        if (!(i.OPCD == 36 || i.OPCD == 32 || i.OPCD == 54 || i.OPCD == 50) || i.RA != 11)
++          break;
++        const s32 step = i.OPCD >= 50 ? 8 : 4;
++        if (op != -1 && (i.OPCD != op || static_cast<int>(i.RD) != reg + 1 ||
++                         static_cast<s32>(i.SIMM_16) != off + step))
++          break;
++        op = i.OPCD;
++        reg = i.RD;
++        off = i.SIMM_16;
++      }
++      s_aot_helper_len[target] = len;
++      return len;
++    });
++  }
 +  const u32 nextPC = analyzer.Analyze(address, &code_block, &m_code_buffer,
 +                                      std::min<size_t>(m_code_buffer.size(), max_instructions));
++  analyzer.SetCallFollowFilter(nullptr);
++  // Where the block ends among the function's own instructions (inlined
++  // helper code lies elsewhere, so it isn't counted).
++  s_aot_stop = address;
++  for (u32 k = 0; k < code_block.m_num_instructions; k++)
++  {
++    if (m_code_buffer[k].skip && m_code_buffer[k].inst.hex == 0x4e800020)
++      s_aot_inlined++;
++    const u32 a = m_code_buffer[k].address;
++    if (a >= address && a < address + 4 * max_instructions)
++      s_aot_stop = std::max(s_aot_stop, a + 4);
++  }
 +  if (cc)
 +    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
 +  else
@@ -7168,6 +7224,7 @@ index 0000000000..e9e7aa870b
 +void CachedInterpreter::AotOnClear()
 +{
 +  s_aot_ready_since = 0;
++  s_aot_helper_len.clear();
 +}
 +
 +// Called every timing slice; about every 250 ms, a scan.
@@ -7610,7 +7667,7 @@ index 0000000000..e9e7aa870b
 +        continue;
 +      }
 +      members.push_back(e);
-+      const u32 stop = a + 4 * e->block->originalSize;
++      const u32 stop = s_aot_stop;  // AotEntryAt's AotJit: the block's end
 +      if (stop < limit)
 +        leaders.insert(stop);  // visited later in this loop (set iterators stay valid)
 +    }
@@ -7673,6 +7730,8 @@ index 0000000000..e9e7aa870b
 +                         static_cast<int>(s_aot_jump_sites - jumps0), skipped);
 +  }
 +  install_batch();
++  if (loud && s_aot_inlined)
++    printf("[aot] %u calls to register save/restore helpers inlined\n", s_aot_inlined);
 +  if (main && s_aot_live + batch_bytes >= limit)
 +    printf("[aot] budget of %zu MB reached; the least-called code stays with the block JIT "
 +           "(DOLPHIN_AOT_BUDGET_MB raises it)\n",
@@ -8160,10 +8219,32 @@ index 8860a42b06..3a7abea2ea 100644
    // counter. This will JIT code if necessary. (This is the reference
    // implementation; high-performance JITs will want to use a custom
 diff --git a/Source/Core/Core/PowerPC/PPCAnalyst.cpp b/Source/Core/Core/PowerPC/PPCAnalyst.cpp
-index 386e349e3b..64f0de3aaf 100644
+index 386e349e3b..38deedde69 100644
 --- a/Source/Core/Core/PowerPC/PPCAnalyst.cpp
 +++ b/Source/Core/Core/PowerPC/PPCAnalyst.cpp
-@@ -895,7 +895,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+@@ -832,10 +832,12 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+   u32 num_inst = 0;
+ 
+   const bool enable_follow = m_enable_branch_following;
++  const bool filtered_follow = m_call_follow_filter && !HasOption(OPTION_BRANCH_FOLLOW);
++  std::size_t limit = block_size;  // grows by each followed callee's length (filtered_follow)
+ 
+   auto& system = Core::System::GetInstance();
+   auto& mmu = system.GetMMU();
+-  for (std::size_t i = 0; i < block_size; ++i)
++  for (std::size_t i = 0; i < limit && i < buffer->size(); ++i)
+   {
+     auto result = mmu.TryReadInstruction(address);
+     if (!result.valid)
+@@ -861,6 +863,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+     SetInstructionStats(block, &code[i], opinfo);
+ 
+     bool follow = false;
++    bool follow_filtered = false;
+ 
+     bool conditional_continue = false;
+ 
+@@ -895,7 +898,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
        {
          code[i].branchTo = code[caller].address + 4;
          if ((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION) &&
@@ -8172,20 +8253,58 @@ index 386e349e3b..64f0de3aaf 100644
          {
            // bclrx with unconditional branch = return
            // Follow it if we can propagate the LR value of the last CALL instruction.
-@@ -949,7 +949,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+@@ -917,6 +920,29 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+         found_call = false;
+       }
+     }
++    else if (filtered_follow)
++    {
++      if (inst.OPCD == 18 && inst.LK && !inst.AA && !found_call)
++      {
++        if (const u32 n = m_call_follow_filter(code[i].branchTo))
++        {
++          follow = follow_filtered = true;
++          found_call = true;
++          caller = i;
++          limit += n;
++        }
++      }
++      else if (inst.OPCD == 19 && inst.SUBOP10 == 16 && !inst.LK && found_call &&
++               (inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION))
++      {
++        // The followed callee's return: carry on after the call.
++        code[i].branchTo = code[caller].address + 4;
++        follow = follow_filtered = true;
++        found_call = false;
++        code[i].skip = true;
++        code[caller].skipLRStack = true;
++      }
++    }
+ 
+     if (HasOption(OPTION_CONDITIONAL_CONTINUE))
+     {
+@@ -949,7 +975,7 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
      code[i].branchIsIdleLoop =
          code[i].branchTo == block->m_address && IsBusyWaitLoop(block, code, i);
  
 -    if (follow && numFollows < BRANCH_FOLLOWING_THRESHOLD)
-+    if (follow && numFollows < m_branch_follow_limit)
++    if (follow && (follow_filtered || numFollows < m_branch_follow_limit))
      {
        // Follow the unconditional branch.
        numFollows++;
 diff --git a/Source/Core/Core/PowerPC/PPCAnalyst.h b/Source/Core/Core/PowerPC/PPCAnalyst.h
-index f9081bae93..002b77bcb8 100644
+index f9081bae93..ea2558c8c4 100644
 --- a/Source/Core/Core/PowerPC/PPCAnalyst.h
 +++ b/Source/Core/Core/PowerPC/PPCAnalyst.h
-@@ -182,6 +182,8 @@ public:
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <functional>
+ #include <vector>
+ 
+ #include "Common/BitSet.h"
+@@ -182,8 +183,16 @@ public:
    bool HasOption(AnalystOption option) const { return !!(m_options & option); }
    void SetDebuggingEnabled(bool enabled) { m_is_debugging_enabled = enabled; }
    void SetBranchFollowingEnabled(bool enabled) { m_enable_branch_following = enabled; }
@@ -8193,15 +8312,26 @@ index f9081bae93..002b77bcb8 100644
 +  void SetBranchFollowLimit(u32 limit) { m_branch_follow_limit = limit; }
    void SetFloatExceptionsEnabled(bool enabled) { m_enable_float_exceptions = enabled; }
    void SetDivByZeroExceptionsEnabled(bool enabled) { m_enable_div_by_zero_exceptions = enabled; }
++  // With OPTION_BRANCH_FOLLOW off: follow only the calls (bl) this accepts,
++  // and their return. It gets the call's target and returns how many
++  // instructions the callee runs to its blr (that one included), or 0 not to
++  // follow it. The callee's instructions don't count toward block_size.
++  // (The ahead-of-time compiler inlines register save/restore helpers so.)
++  void SetCallFollowFilter(std::function<u32(u32)> filter) { m_call_follow_filter = std::move(filter); }
    u32 Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer, std::size_t block_size) const;
-@@ -206,6 +208,7 @@ private:
+ 
+ private:
+@@ -206,8 +215,10 @@ private:
  
    bool m_is_debugging_enabled = false;
    bool m_enable_branch_following = false;
 +  u32 m_branch_follow_limit = 2;
    bool m_enable_float_exceptions = false;
    bool m_enable_div_by_zero_exceptions = false;
++  std::function<u32(u32)> m_call_follow_filter;
  };
+ 
+ void FindFunctions(const Core::CPUThreadGuard& guard, u32 startAddr, u32 endAddr,
 diff --git a/Source/Core/DolphinLibretro/Audio.cpp b/Source/Core/DolphinLibretro/Audio.cpp
 index 04deefa3ea..4e183854df 100644
 --- a/Source/Core/DolphinLibretro/Audio.cpp

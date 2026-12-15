@@ -253,3 +253,24 @@ thread's busy time in optimized code (main 84.0%, modules 8.5%), block JIT
   (`DOLPHIN_AOT_DELAY_MS`), started over by a save state load (block cache
   cleared): the arcade loads its resume point right after the start, which
   threw the first compile away.
+
+## Save/restore helpers inlined (2026-12-15)
+
+Ordon's hottest functions after the matrix math were __save_gpr (1.8%) and
+__restore_gpr (1.6%): a function saves its non-volatile registers by calling
+into the middle of a run of `stw rN, d(r11)` (restores: `lwz`; the _fpr
+ones: `stfd`/`lfd`) ending in blr. Each was a call between wasm functions:
+every register written back before, reloaded after. The analyzer now takes
+a call-follow filter (PPCAnalyzer::SetCallFollowFilter; only with
+OPTION_BRANCH_FOLLOW off): AotJit gives it one that recognizes those
+helpers by their instructions (consecutive registers, offsets rising, base
+r11, up to blr; no names needed), so the call and its return are followed
+and the stores or loads compiled in place; the callee's instructions don't
+count toward the block's size, and the block's end in its function is taken
+from its own instructions. `DOLPHIN_AOT_INLINE=0` turns it off; the console
+says how many calls were inlined.
+
+test-content/savetest: Metrowerks-style helpers, a function saving r20-r31
+and f28-f31 through them, overwriting all, restoring; the C caller keeps its
+own values in those registers across the calls. Checksum `c84e 9bde` with
+AOT off, on, and inlining off; 4 calls inlined. Other programs unchanged.
