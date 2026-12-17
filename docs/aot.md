@@ -342,3 +342,14 @@ way `loaded`/`dirty` carry `pinned`. `DOLPHIN_AOT_FPIN=0` turns it off.
 All test checksums unchanged (fpbench, psqtest included). Speed: not
 measurable on this box (psqtest varied 554-5734 it/s between identical
 runs); profile in Chrome with the switch on and off.
+
+## Cut-off blocks end with an inline store (2026-12-17)
+
+A block cut off by the length limit (not ending in a branch) ends with
+`WriteBrokenBlockNPC`, which only sets npc to the next instruction. The
+wasm code still emitted it as an unknown callback: write every cached
+register back, an indirect call into C++, then reload them all. It's now
+the store itself, with every cached register kept. In the Ordon and Outset
+traces of the 69ffe66 build the callback was 1.3-1.4% of the CPU thread.
+`DOLPHIN_WASM_JIT_INLINE_BROKEN=0` restores the callback. Checksums
+unchanged (fpbench has such blocks: its code went 0.8 -> 0.7 MB).
