@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..e353177faa
+index 0000000000..4164573e0a
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5472 @@
+@@ -0,0 +1,5478 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2595,7 +2595,8 @@ index 0000000000..e353177faa
 +  L_V2 = 7,    // second value (psq_st's ps1); never touched by Translate
 +  L_GPR0 = 8,  // r0..r31 cached in locals (Emitter::PushGPR / SetGPR)
 +  L_RET = 8 + 32,  // AOT function leaving: a call's return address, else 0
-+  L_I32_COUNT = 8 + 33,
++  L_PC = 8 + 33,   // AOT function: pc (what the exits stored), for the jumps and the dispatch
++  L_I32_COUNT = 8 + 34,
 +  L_X = L_I32_COUNT,  // i64 scratch
 +  L_X2,               // i64 scratch
 +  L_I64_END,
@@ -5953,10 +5954,13 @@ index 0000000000..e353177faa
 +      c.I32Add();
 +      c.I32Store();
 +    }
-+    // pc = npc
++    // pc = npc (in function mode kept in L_PC too, for the checks below and
++    // the dispatch at the top)
 +    c.I32ConstU(ppc);
 +    c.I32ConstU(ppc);
 +    c.I32Load(machine.npc);
++    if (fn)
++      c.LocalTee(L_PC);
 +    c.I32Store(machine.pc);
 +    // downcount -= n
 +    c.I32ConstU(ppc);
@@ -5972,8 +5976,7 @@ index 0000000000..e353177faa
 +      c.LocalGet(L_T);
 +      c.I32Const(0);
 +      c.I32GtS();
-+      c.I32ConstU(ppc);
-+      c.I32Load(machine.pc);
++      c.LocalGet(L_PC);
 +      c.I32ConstU(bp->effectiveAddress);
 +      c.I32Eq();
 +      c.I32And();
@@ -5987,8 +5990,7 @@ index 0000000000..e353177faa
 +      c.LocalGet(L_T);
 +      c.I32Const(0);
 +      c.I32GtS();
-+      c.I32ConstU(ppc);
-+      c.I32Load(machine.pc);
++      c.LocalGet(L_PC);
 +      c.I32ConstU(fn->lo);
 +      c.I32Sub();
 +      c.I32ConstU(fn->hi - fn->lo);
@@ -6222,6 +6224,9 @@ index 0000000000..e353177faa
 +    for (u32 r = 0; r < 32; r++)
 +      if (pinned & (1u << r))
 +        emitter.Use(r);
++    c.I32ConstU(ppc);
++    c.I32Load(machine.pc);
++    c.LocalSet(L_PC);
 +    c.Loop();   // $resume: a function called from the shared exit came back here
 +    c.Block();  // $leave: the shared exit follows it
 +    c.Loop();   // $top
@@ -6231,8 +6236,7 @@ index 0000000000..e353177faa
 +    std::vector<u32> table((fn->hi - fn->lo) / 4, static_cast<u32>(nmem));
 +    for (size_t i = 0; i < nmem; i++)
 +      table[(members[i]->block->effectiveAddress - fn->lo) / 4] = static_cast<u32>(i);
-+    c.I32ConstU(ppc);
-+    c.I32Load(machine.pc);
++    c.LocalGet(L_PC);
 +    c.I32ConstU(fn->lo);
 +    c.I32Sub();
 +    c.I32Const(2);
@@ -6847,6 +6851,8 @@ index 0000000000..e353177faa
 +        if (pinned & (1u << r))
 +          emitter.Use(r);
 +      bump(3);  // resumed after a call
++      c.LocalGet(L_RET);  // pc, as just checked
++      c.LocalSet(L_PC);
 +      c.Br(3);  // $resume (if, $nocall, if)
 +      c.End();
 +      c.I32Const(0);  // anything else: the dispatcher takes it from memory

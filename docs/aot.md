@@ -304,3 +304,9 @@ function, chain through the dispatcher): retbench 41% slower, correct
 results. `DOLPHIN_AOT_COUNT=1` counts the shared exit's paths
 (`Module._dolphin_aot_counter(0..7)`: leaves, calls, called, resumed,
 chained, to the dispatcher; compile-time call / other exit sites).
+
+Step 2: pc in a local (L_PC). Each exit loads npc once (stored to pc as
+before, kept in L_PC); the two checks and the dispatch at the top use the
+local instead of reading pc from memory three more times. L_PC is set from
+memory on entry and from L_RET when resuming after a direct call. Checksums
+unchanged; test programs at the top of this box's range.
