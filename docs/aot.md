@@ -326,3 +326,19 @@ lmw/stmw ranges) stay inline, and so does the block JIT.
 69611 and 15463 -> 12458 bytes (from 102338 / 21463 before step 1).
 Checksums unchanged, lcbench's locked-cache accesses (through the helpers)
 included.
+
+## Float registers pinned in locals (2026-12-17)
+
+GPRs used by an AOT function already stay in wasm locals across its blocks;
+FPRs didn't: every jump between blocks wrote changed paired-single halves
+back to memory and the next block reloaded them. Now the FPRs a function
+touches (found by the sizing pass, as for the GPRs) are pinned too: loaded
+once on entry and after resuming from a direct call, written back only at
+the function's exits (Flush), the `$default` leave, and around anything that
+leaves the function. Block-to-block jumps (own loop, `br $top`) keep them in
+the locals; FPRs the function never touches aren't loaded. The emitter's
+per-half `floaded`/`fdirty` masks carry the pinned set (`fpinned`) the same
+way `loaded`/`dirty` carry `pinned`. `DOLPHIN_AOT_FPIN=0` turns it off.
+All test checksums unchanged (fpbench, psqtest included). Speed: not
+measurable on this box (psqtest varied 554-5734 it/s between identical
+runs); profile in Chrome with the switch on and off.

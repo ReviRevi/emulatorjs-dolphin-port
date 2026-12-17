@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..bd73b22f23
+index 0000000000..62f67fa8cb
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5558 @@
+@@ -0,0 +1,5618 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2772,24 +2772,48 @@ index 0000000000..bd73b22f23
 +  // (MarkPinnedDirty), so every exit writes back whatever may differ.
 +  u32 pinned = 0;
 +  u32 pinned_written = 0;
++  // FPRs the same way (fpinned: both halves of each pinned register, as
++  // floaded/fdirty bits).
++  u64 fpinned = 0;
++  u64 fpinned_written = 0;
++  static u64 FHalves(u32 regs)
++  {
++    u64 h = 0;
++    for (u32 r = 0; r < 32; r++)
++      if (regs & (1u << r))
++        h |= 3ull << (2 * r);
++    return h;
++  }
++  bool AnyPinned() const { return pinned || fpinned; }
 +  // Every register read or written / left dirty, for the first (sizing) pass.
 +  u32 ever_used = 0;
 +  u32 ever_dirty = 0;
++  u32 ever_fused = 0;     // FPRs (registers) read or written
++  u32 ever_fwritten = 0;  // FPRs written
 +  void Sync()
 +  {
 +    for (u32 r = 0; r < 32; r++)
 +      if ((pinned & ~loaded) & (1u << r))
 +        Use(r);
++    for (u32 r = 0; r < 32; r++)
++      if (((fpinned & ~floaded) >> (2 * r)) & 3)
++        UseF(r);
 +  }
 +  // Sync on one branch only: the other path keeps its own state.
 +  void SyncInBranch()
 +  {
 +    const u32 loaded0 = loaded;
++    const u64 floaded0 = floaded;
 +    Sync();
 +    loaded = loaded0;
++    floaded = floaded0;
 +  }
-+  void MarkPinnedDirty() { dirty |= pinned & pinned_written & loaded; }
-+  // Write back the registers that aren't pinned (and the FPRs).
++  void MarkPinnedDirty()
++  {
++    dirty |= pinned & pinned_written & loaded;
++    fdirty |= fpinned & fpinned_written & floaded;
++  }
++  // Write back the registers (GPRs and FPR halves) that aren't pinned.
 +  void FlushUnpinned(bool keep_dirty)
 +  {
 +    ever_dirty |= dirty;
@@ -2803,16 +2827,25 @@ index 0000000000..bd73b22f23
 +    }
 +    if (!keep_dirty)
 +      dirty &= pinned;
-+    FlushF(keep_dirty);
++    for (u32 b = 0; b < 64; b++)
++    {
++      if (!(((fdirty & ~fpinned) >> b) & 1))
++        continue;
++      c.I32ConstU(m.ppc);
++      c.LocalGet(L_PS0 + b);
++      c.F64Store(PSOff(b >> 1, b & 1));
++    }
++    if (!keep_dirty)
++      fdirty &= fpinned;
 +  }
 +  // At the start of a block of the function: pinned registers are in their
-+  // locals (every way in syncs them); FPRs aren't cached.
++  // locals (every way in syncs them); other FPRs aren't cached.
 +  void EnterPinned()
 +  {
 +    loaded = pinned;
 +    dirty = pinned & pinned_written;
-+    floaded = 0;
-+    fdirty = 0;
++    floaded = fpinned;
++    fdirty = fpinned & fpinned_written;
 +  }
 +  // Reload r from PowerPCState into its local (it stays marked loaded).
 +  void Reload(u32 r)
@@ -3016,6 +3049,7 @@ index 0000000000..bd73b22f23
 +  }
 +  void UseF(u32 r)
 +  {
++    ever_fused |= 1u << r;
 +    for (u32 h = 0; h < 2; h++)
 +    {
 +      if (FCached(r, h))
@@ -3041,6 +3075,7 @@ index 0000000000..bd73b22f23
 +  }
 +  void PushPS(u32 r, u32 half)  // as f64
 +  {
++    ever_fused |= 1u << r;
 +    if (FCached(r, half))
 +    {
 +      c.LocalGet(L_PS0 + 2 * r + half);
@@ -3051,6 +3086,7 @@ index 0000000000..bd73b22f23
 +  }
 +  void PushPSBits(u32 r, u32 half)  // as i64
 +  {
++    ever_fused |= 1u << r;
 +    if (FCached(r, half))
 +    {
 +      c.LocalGet(L_PS0 + 2 * r + half);
@@ -3062,6 +3098,8 @@ index 0000000000..bd73b22f23
 +  }
 +  void StorePSFromLocal(u32 r, u32 half, u32 local_f64)
 +  {
++    ever_fused |= 1u << r;
++    ever_fwritten |= 1u << r;
 +    if (fdefer && FCached(r, half))
 +    {
 +      c.LocalGet(local_f64);
@@ -3080,6 +3118,8 @@ index 0000000000..bd73b22f23
 +  }
 +  void StorePSBitsFromLocal(u32 r, u32 half, u32 local_i64)
 +  {
++    ever_fused |= 1u << r;
++    ever_fwritten |= 1u << r;
 +    if (fdefer && FCached(r, half))
 +    {
 +      c.LocalGet(local_i64);
@@ -5707,6 +5747,10 @@ index 0000000000..bd73b22f23
 +// The machine the last AOT function was compiled for, and whether its
 +// uncommon address translations are calls to module helpers.
 +std::optional<Machine> s_aot_machine;
++// FPRs pinned in the function being compiled (set by AotCompile for the real
++// pass), and the ones the last EmitWasmCode used / wrote (the sizing pass).
++u32 s_aot_fpin = 0, s_aot_fpin_written = 0;
++u32 s_aot_last_fused = 0, s_aot_last_fwritten = 0;
 +bool AotMemCalls()
 +{
 +  static const bool on = WebGLDebugFlag("DOLPHIN_AOT_MEMCALL", 1) != 0;
@@ -5954,6 +5998,8 @@ index 0000000000..bd73b22f23
 +  }
 +  emitter.pinned = pinned;
 +  emitter.pinned_written = pinned_written;
++  emitter.fpinned = fn ? Emitter::FHalves(s_aot_fpin) : 0;
++  emitter.fpinned_written = Emitter::FHalves(s_aot_fpin_written) & emitter.fpinned;
 +  auto call_callback = [&](AnyCallback cb, const u8* payload) {
 +    // if (cb(ppc_state, payload) == 0) return;
 +    emitter.Flush();
@@ -6301,6 +6347,9 @@ index 0000000000..bd73b22f23
 +    for (u32 r = 0; r < 32; r++)
 +      if (pinned & (1u << r))
 +        emitter.Use(r);
++    for (u32 r = 0; r < 32; r++)
++      if ((emitter.fpinned >> (2 * r)) & 3)
++        emitter.UseF(r);
 +    c.I32ConstU(ppc);
 +    c.I32Load(machine.pc);
 +    c.LocalSet(L_PC);
@@ -6331,7 +6380,7 @@ index 0000000000..bd73b22f23
 +  {
 +    c.End();  // $b<mi>
 +    fn_top_extra = static_cast<u32>(nmem - mi) + 1;
-+    if (pinned)
++    if (emitter.AnyPinned())
 +      emitter.EnterPinned();
 +    else
 +      emitter.Invalidate();
@@ -6559,12 +6608,12 @@ index 0000000000..bd73b22f23
 +            fits = false;
 +        if (fits)
 +        {
-+          if (emitter.pinned)
++          if (emitter.AnyPinned())
 +          {
-+            // Pinned GPRs stay in their locals; the rest as before.
++            // Pinned registers stay in their locals; the rest as before.
 +            emitter.FlushUnpinned(false);
 +            emitter.loaded &= emitter.pinned;
-+            emitter.floaded = 0;
++            emitter.floaded &= emitter.fpinned;
 +            emitter.Sync();
 +            emitter.MarkPinnedDirty();
 +          }
@@ -6674,7 +6723,7 @@ index 0000000000..bd73b22f23
 +          c.I32ConstU(ppc);
 +          c.LocalGet(L_T);
 +          c.I32Store(machine.downcount);
-+          if (emitter.pinned)
++          if (emitter.AnyPinned())
 +          {
 +            emitter.FlushUnpinned(true);
 +            emitter.SyncInBranch();
@@ -6701,7 +6750,7 @@ index 0000000000..bd73b22f23
 +            target_ahead(p, prev_pc, target))
 +        {
 +          // taken: npc != fall-through -> jump ahead within the block
-+          if (emitter.pinned)
++          if (emitter.AnyPinned())
 +          {
 +            emitter.FlushUnpinned(true);
 +            emitter.Sync();
@@ -6800,7 +6849,8 @@ index 0000000000..bd73b22f23
 +    c.End();  // $default: pc isn't the start of one of the function's blocks: leave
 +    emitter.loaded = pinned;
 +    emitter.dirty = pinned & pinned_written;
-+    emitter.floaded = emitter.fdirty = 0;
++    emitter.floaded = emitter.fpinned;
++    emitter.fdirty = emitter.fpinned & emitter.fpinned_written;
 +    emitter.Flush();
 +    c.I32Const(0);
 +    c.LocalSet(L_RET);
@@ -6927,6 +6977,9 @@ index 0000000000..bd73b22f23
 +      for (u32 r = 0; r < 32; r++)
 +        if (pinned & (1u << r))
 +          emitter.Use(r);
++      for (u32 r = 0; r < 32; r++)
++        if ((emitter.fpinned >> (2 * r)) & 3)
++          emitter.UseF(r);
 +      bump(3);  // resumed after a call
 +      c.LocalGet(L_RET);  // pc, as just checked
 +      c.LocalSet(L_PC);
@@ -6965,6 +7018,8 @@ index 0000000000..bd73b22f23
 +    c.End();  // $resume
 +  }
 +  c.I32Const(0);  // not reached: every block ends in EndBlock
++  s_aot_last_fused = emitter.ever_fused;
++  s_aot_last_fwritten = emitter.ever_fwritten;
 +  out = std::move(c.bytes);
 +  return true;
 +}
@@ -7871,7 +7926,12 @@ index 0000000000..bd73b22f23
 +      continue;
 +    }
 +    u32 used2 = 0, written2 = 0;
-+    if (!EmitWasmCode(members, &fn, pin ? (used | written) : 0, written, code, used2, written2))
++    static const bool fpin = WebGLDebugFlag("DOLPHIN_AOT_FPIN", 1) != 0;
++    s_aot_fpin = fpin && s_fpr_cache ? s_aot_last_fused : 0;
++    s_aot_fpin_written = s_aot_last_fwritten;
++    const bool ok2 = EmitWasmCode(members, &fn, pin ? (used | written) : 0, written, code, used2, written2);
++    s_aot_fpin = s_aot_fpin_written = 0;
++    if (!ok2)
 +    {
 +      skipped++;
 +      continue;
