@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..4164573e0a
+index 0000000000..bd73b22f23
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5478 @@
+@@ -0,0 +1,5558 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2660,6 +2660,41 @@ index 0000000000..4164573e0a
 +{
 +public:
 +  Emitter(WasmJit::CodeWriter& c, const Machine& m) : c(c), m(m) {}
++
++  // AOT functions: the uncommon address translation (TranslateGeneric) is a
++  // call to the module's helper for that access instead of inline code (see
++  // AotMemHelpers); the plain-RAM fast path stays inline.
++  bool mem_helpers = false;
++  static u32 MemHelperIndex(u32 size, bool store, bool dr)
++  {
++    const u32 log = size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3;
++    return (dr ? 8 : 0) + (store ? 4 : 0) + log;
++  }
++  // The helper's body: L_EA (local 0) is its parameter; returns the host
++  // address, or 0 for the slow path.
++  void MemHelperBody(u32 size, bool store)
++  {
++    c.Block();
++    TranslateGeneric(size, store, 0);
++    c.LocalGet(L_HOST);
++    c.Return();
++    c.End();
++    c.I32Const(0);
++  }
++  // TranslateGeneric, or a call to the helper doing it.
++  void TranslateUncommon(u32 size, bool store, u32 depth)
++  {
++    if (mem_helpers && (size == 1 || size == 2 || size == 4 || size == 8))
++    {
++      c.LocalGet(L_EA);
++      c.Call(MemHelperIndex(size, store, m.dr));
++      c.LocalTee(L_HOST);
++      c.I32Eqz();
++      c.BrIf(depth);
++      return;
++    }
++    TranslateGeneric(size, store, depth);
++  }
 +
 +  // ---- registers ----
 +  // GPRs live in locals within a block: loaded on first use, written back
@@ -3327,11 +3362,11 @@ index 0000000000..4164573e0a
 +      c.I32Add();
 +      c.LocalSet(L_HOST);
 +      c.Else();
-+      TranslateGeneric(size, store, depth + 1);
++      TranslateUncommon(size, store, depth + 1);
 +      c.End();
 +      return;
 +    }
-+    TranslateGeneric(size, store, depth);
++    TranslateUncommon(size, store, depth);
 +  }
 +
 +  void TranslateGeneric(u32 size, bool store, u32 depth)
@@ -5669,6 +5704,43 @@ index 0000000000..4164573e0a
 +  u32 entry = 0;
 +};
 +std::optional<AotDol> s_aot_dol;
++// The machine the last AOT function was compiled for, and whether its
++// uncommon address translations are calls to module helpers.
++std::optional<Machine> s_aot_machine;
++bool AotMemCalls()
++{
++  static const bool on = WebGLDebugFlag("DOLPHIN_AOT_MEMCALL", 1) != 0;
++  return on;
++}
++// The 16 helpers every AOT module starts with (Emitter::MemHelperIndex:
++// size 1/2/4/8, load/store, MSR.DR off/on): TranslateGeneric as a function of
++// the effective address, returning the host address or 0 (slow path).
++std::vector<std::vector<u8>> AotMemHelpers()
++{
++  std::vector<std::vector<u8>> out(16);
++  for (int dr = 0; dr < 2; dr++)
++  {
++    for (int st = 0; st < 2; st++)
++    {
++      for (const u32 size : {1u, 2u, 4u, 8u})
++      {
++        Machine m = *s_aot_machine;
++        m.dr = dr != 0;
++        WasmJit::CodeWriter code;
++        Emitter e(code, m);
++        e.MemHelperBody(size, st != 0);
++        WasmJit::CodeWriter body;
++        body.U32(1);
++        body.U32(7);  // locals 1..7 (L_E .. L_V2); local 0, the parameter, is L_EA
++        body.Byte(WasmJit::I32);
++        body.Append(code.bytes);
++        body.End();
++        out[Emitter::MemHelperIndex(size, st != 0, dr != 0)] = std::move(body.bytes);
++      }
++    }
++  }
++  return out;
++}
 +std::atomic<bool> s_aot_requested{false};
 +// After the main program is prepared: code the game loads later (its modules,
 +// "RELs"), and functions dissolved since (code patched or reloaded, or every
@@ -5875,6 +5947,11 @@ index 0000000000..4164573e0a
 +  CodeWriter c;
 +  Emitter emitter(c, machine);
 +  emitter.fdefer = s_fpr_cache && s_fpr_defer;
++  if (fn && AotMemCalls())
++  {
++    emitter.mem_helpers = true;
++    s_aot_machine = machine;
++  }
 +  emitter.pinned = pinned;
 +  emitter.pinned_written = pinned_written;
 +  auto call_callback = [&](AnyCallback cb, const u8* payload) {
@@ -7660,8 +7737,11 @@ index 0000000000..4164573e0a
 +      }
 +      for (const std::string& nm : names)
 +        name_ptrs.push_back(nm.c_str());
++      const std::vector<std::vector<u8>> helpers =
++          AotMemCalls() && s_aot_machine ? AotMemHelpers() : std::vector<std::vector<u8>>{};
 +      const std::vector<u8> module = BuildModuleMulti(
-+          {{L_I32_COUNT, I32}, {L_I64_COUNT, I64}, {L_F64_COUNT, F64}}, codes, name_ptrs);
++          {{L_I32_COUNT, I32}, {L_I64_COUNT, I64}, {L_F64_COUNT, F64}}, codes, name_ptrs, TYPE_I_V,
++          nullptr, helpers.empty() ? nullptr : &helpers);
 +      // Debugging: the first few modules to /aotdump/<address>.wasm in the
 +      // emulator's file system (FS.readFile from the page).
 +      static int dumps = WebGLDebugFlag("DOLPHIN_AOT_DUMP", 0);
@@ -7903,10 +7983,10 @@ index 665329729e..8815b4e6bf 100644
  #undef LOOKUP_KV
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
 new file mode 100644
-index 0000000000..c56f23263c
+index 0000000000..320a35026b
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/WasmEmitter.h
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,401 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -8160,8 +8240,12 @@ index 0000000000..c56f23263c
 +                                        const std::vector<const std::vector<u8>*>& codes,
 +                                        const std::vector<const char*>& names,
 +                                        u32 func_type = TYPE_I_V,
-+                                        const char* single_export = nullptr)
++                                        const char* single_export = nullptr,
++                                        const std::vector<std::vector<u8>>* helpers = nullptr)
 +{
++  // helpers: functions of type TYPE_I_I placed first (indices 0..H-1, each body
++  // complete with its locals; not exported), so code can call them by a fixed
++  // index; the module's own functions follow at H+i (exported "f<i>").
 +  CodeWriter m;
 +  // magic + version
 +  const u8 header[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
@@ -8173,6 +8257,7 @@ index 0000000000..c56f23263c
 +    m.Append(body.bytes);
 +  };
 +  const u32 n = static_cast<u32>(codes.size());
++  const u32 h = helpers ? static_cast<u32>(helpers->size()) : 0;
 +
 +  // Type section
 +  {
@@ -8220,7 +8305,9 @@ index 0000000000..c56f23263c
 +  // Function section
 +  {
 +    CodeWriter s;
-+    s.U32(n);
++    s.U32(h + n);
++    for (u32 i = 0; i < h; i++)
++      s.U32(TYPE_I_I);
 +    for (u32 i = 0; i < n; i++)
 +      s.U32(func_type);
 +    section(3, s);
@@ -8235,14 +8322,19 @@ index 0000000000..c56f23263c
 +      std::snprintf(ename, sizeof(ename), "f%u", i);
 +      s.Name(n == 1 && single_export ? single_export : ename);
 +      s.Byte(0x00);  // func
-+      s.U32(i);
++      s.U32(h + i);
 +    }
 +    section(7, s);
 +  }
 +  // Code section
 +  {
 +    CodeWriter s;
-+    s.U32(n);
++    s.U32(h + n);
++    for (u32 i = 0; i < h; i++)
++    {
++      s.U32(static_cast<u32>((*helpers)[i].size()));
++      s.Append((*helpers)[i]);
++    }
 +    for (u32 i = 0; i < n; i++)
 +    {
 +      CodeWriter body;
@@ -8272,7 +8364,7 @@ index 0000000000..c56f23263c
 +      {
 +        if (i < names.size() && names[i])
 +        {
-+          fnames.U32(i);
++          fnames.U32(h + i);
 +          fnames.Name(names[i]);
 +        }
 +      }

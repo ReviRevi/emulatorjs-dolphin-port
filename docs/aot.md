@@ -310,3 +310,19 @@ before, kept in L_PC); the two checks and the dispatch at the top use the
 local instead of reading pc from memory three more times. L_PC is set from
 memory on entry and from L_RET when resuming after a direct call. Checksums
 unchanged; test programs at the top of this box's range.
+
+## Leaner code, step 3: uncommon address translation out of line (2026-12-17)
+
+Every load and store carried, besides its plain-RAM fast path, a full inline
+copy of the uncommon translation (TranslateGeneric: data BATs, page
+crossing, the locked cache, MEM2, cache-inhibited stores), in an `else`
+that games rarely take. Now every AOT module starts with 16 helper
+functions (fixed indices 0..15: size 1/2/4/8, load/store, MSR.DR off/on;
+BuildModuleMulti's `helpers`), each TranslateGeneric as a function of the
+effective address returning the host address or 0 for the slow path; the
+access calls its helper (5 instructions) instead. Other sizes (dcbz's 32,
+lmw/stmw ranges) stay inline, and so does the block JIT.
+`DOLPHIN_AOT_MEMCALL=0` turns it off. judgebench's functions: 78994 ->
+69611 and 15463 -> 12458 bytes (from 102338 / 21463 before step 1).
+Checksums unchanged, lcbench's locked-cache accesses (through the helpers)
+included.
