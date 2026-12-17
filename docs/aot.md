@@ -274,3 +274,33 @@ test-content/savetest: Metrowerks-style helpers, a function saving r20-r31
 and f28-f31 through them, overwriting all, restoring; the C caller keeps its
 own values in those registers across the calls. Checksum `c84e 9bde` with
 AOT off, on, and inlining off; 4 calls inlined. Other programs unchanged.
+
+## Leaner code, step 1: one shared exit per function (2026-12-17)
+
+A dump of judgebench's AOT module (`DOLPHIN_AOT_DUMP=n` writes the first n
+modules to /aotdump/<address>.wasm in the emulator's file system; binaryen's
+wasm-dis reads them) showed where the size went: a 256-instruction function
+was 102 KB of wasm (~400 bytes per PowerPC instruction, twice its blocks
+compiled alone), with 4495 stores and the PowerPCState address as a
+constant 5749 times. Every exit carried its own register write-back three
+times over (out of time, the direct-call path with its reload, and the plain
+exit), mostly cold.
+
+Now every way out of a function (out of time, a call, a branch out, a pc
+that isn't one of its blocks) writes back only what it changed since the
+last write-back, puts the return address of a call in a local (L_RET, else
+0) and branches to one shared exit after `$top`: there a call to another AOT
+function is made (then, back at the return point with time left, the pinned
+registers are reloaded and `$resume`, a loop around the whole body, goes
+through the dispatch at the top again); called directly or out of time it
+returns 0; else it returns the next compiled function for pc (the
+dispatcher's loop calls it), or 0. judgebench's functions: 102338 -> 78994,
+21463 -> 15463 bytes. Speed on the test programs the same within this box's
+(large) noise, A/B against the previous core.
+
+Found while measuring: a jump to the shared exit one level too far (onto
+`$resume`) made every call take the slow road (dispatch, not a block of the
+function, chain through the dispatcher): retbench 41% slower, correct
+results. `DOLPHIN_AOT_COUNT=1` counts the shared exit's paths
+(`Module._dolphin_aot_counter(0..7)`: leaves, calls, called, resumed,
+chained, to the dispatcher; compile-time call / other exit sites).

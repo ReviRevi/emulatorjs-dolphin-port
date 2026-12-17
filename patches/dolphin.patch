@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..9ba03963d5
+index 0000000000..e353177faa
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5385 @@
+@@ -0,0 +1,5472 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2453,6 +2453,7 @@ index 0000000000..9ba03963d5
 +#include "Core/PowerPC/Interpreter/Interpreter.h"
 +#include "Core/PowerPC/PPCTables.h"
 +#include "Core/PowerPC/PowerPC.h"
++#include "Common/FileUtil.h"
 +#include "Common/IOFile.h"
 +#include "Common/Swap.h"
 +#include "Core/Core.h"
@@ -2593,7 +2594,8 @@ index 0000000000..9ba03963d5
 +  L_V = 6,     // result value
 +  L_V2 = 7,    // second value (psq_st's ps1); never touched by Translate
 +  L_GPR0 = 8,  // r0..r31 cached in locals (Emitter::PushGPR / SetGPR)
-+  L_I32_COUNT = 8 + 32,
++  L_RET = 8 + 32,  // AOT function leaving: a call's return address, else 0
++  L_I32_COUNT = 8 + 33,
 +  L_X = L_I32_COUNT,  // i64 scratch
 +  L_X2,               // i64 scratch
 +  L_I64_END,
@@ -5691,6 +5693,7 @@ index 0000000000..9ba03963d5
 +bool s_aot_first = false;      // the first compile: always shows its progress
 +u32 s_aot_stop = 0;            // where AotJit's block ends in its function (inlined code aside)
 +u32 s_aot_inlined = 0;         // helper calls inlined (the analyzer skipped their returns)
++u32 s_aot_cnt[8] = {};         // debugging (DOLPHIN_AOT_COUNT): shared-exit paths taken
 +std::unordered_map<u32, u32> s_aot_helper_len;  // call target -> inlinable helper's length (0: not one)
 +constexpr int AOT_MAX_REDO = 16;  // a module patched over and over stays with the block JIT
 +}  // namespace
@@ -5918,6 +5921,7 @@ index 0000000000..9ba03963d5
 +           (i.OPCD == 19 && (i.SUBOP10 == 528 || i.SUBOP10 == 16) && i.LK);
 +  };
 +  const u32 depth_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_aot_call_depth));
++  static const bool aot_calls = WebGLDebugFlag("DOLPHIN_AOT_CALLS", 1) != 0;
 +  auto end_block_inline = [&](const EndBlockOperands<false>& op, u32 loop_depth = 0,
 +                              bool in_branch = false, int kind = 0, u32 ret_pc = 0,
 +                              bool call = false) {
@@ -5964,141 +5968,50 @@ index 0000000000..9ba03963d5
 +    c.I32Store(machine.downcount);
 +    if (fn)
 +    {
-+      // Out of time: write everything back and leave to the dispatcher.
++      // Back to this block's start with time left: loop right here.
 +      c.LocalGet(L_T);
 +      c.I32Const(0);
-+      c.I32LeS();
-+      c.If();
-+      emitter.Flush(true);
-+      c.I32Const(0);
-+      c.Return();
-+      c.End();
-+      // Back to this block's start: loop right here.
++      c.I32GtS();
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.pc);
 +      c.I32ConstU(bp->effectiveAddress);
 +      c.I32Eq();
++      c.I32And();
 +      c.If();
 +      emitter.FlushUnpinned(true);
 +      emitter.SyncInBranch();
 +      c.Br(loop_depth + 1);
 +      c.End();
-+      // A block of this function: back to its dispatch, registers in place.
++      // A block of this function with time left: back to its dispatch,
++      // registers in place.
++      c.LocalGet(L_T);
++      c.I32Const(0);
++      c.I32GtS();
 +      c.I32ConstU(ppc);
 +      c.I32Load(machine.pc);
 +      c.I32ConstU(fn->lo);
 +      c.I32Sub();
 +      c.I32ConstU(fn->hi - fn->lo);
 +      c.I32LtU();
++      c.I32And();
 +      c.If();
 +      emitter.FlushUnpinned(true);
 +      emitter.SyncInBranch();
 +      s_aot_jump_sites++;
 +      c.Br(loop_depth + 1 + fn_top_extra);
 +      c.End();
-+      if (call && WebGLDebugFlag("DOLPHIN_AOT_CALLS", 1))
-+      {
-+        // A call to another AOT function: call it right here (a wasm call),
-+        // and carry on inline when it comes back to the return point.
-+        c.I32ConstU(depth_addr);
-+        c.I32Load();
-+        c.I32ConstU(AOT_MAX_CALL_DEPTH);
-+        c.I32LtU();
-+        c.If();
-+        c.Block();  // $nocall
-+        // entry = fast_map[(pc >> 2) & mask] -> block -> normalEntry operands
-+        c.I32ConstU(ppc);
-+        c.I32Load(machine.pc);
-+        c.LocalTee(L_V);
-+        c.I32Const(2);
-+        c.I32ShrU();
-+        c.I32ConstU(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK);
-+        c.I32And();
-+        c.I32Const(2);
-+        c.I32Shl();
-+        c.I32ConstU(fast_map);
-+        c.I32Add();
-+        c.I32Load();
-+        c.LocalTee(L_E);
-+        c.I32Eqz();
-+        c.BrIf(0);
-+        c.LocalGet(L_E);
-+        c.I32Load(offsetof(JitBlockData, effectiveAddress));
-+        c.LocalGet(L_V);
-+        c.I32Ne();
-+        c.LocalGet(L_E);
-+        c.I32Load(offsetof(JitBlockData, feature_flags));
-+        c.I32ConstU(ppc);
-+        c.I32Load(machine.feature_flags);
-+        c.I32Ne();
-+        c.I32Or();
-+        c.BrIf(0);
-+        c.LocalGet(L_E);
-+        c.I32Load(offsetof(JitBlockData, normalEntry));
-+        c.LocalTee(L_E);
-+        c.I32Load();
-+        c.I32ConstU(wasm_entry_cb);
-+        c.I32Ne();
-+        c.BrIf(0);
-+        c.LocalGet(L_E);
-+        c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, calls));
-+        c.I32ConstU(WASM_JIT_AOT);
-+        c.I32Ne();
-+        c.BrIf(0);
-+        c.LocalGet(L_E);
-+        c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, fn));
-+        c.LocalTee(L_E);
-+        c.I32Eqz();
-+        c.BrIf(0);
-+        emitter.Flush(true);
-+        c.I32ConstU(depth_addr);
-+        c.I32ConstU(depth_addr);
-+        c.I32Load();
-+        c.I32Const(1);
-+        c.I32Add();
-+        c.I32Store();
-+        c.Loop();  // a callee may hand back another function to run
-+        c.LocalGet(L_E);
-+        c.CallIndirect(TYPE_I_V);
-+        c.LocalTee(L_E);
-+        c.BrIf(0);
-+        c.End();
-+        c.I32ConstU(depth_addr);
-+        c.I32ConstU(depth_addr);
-+        c.I32Load();
-+        c.I32Const(1);
-+        c.I32Sub();
-+        c.I32Store();
-+        // Back at the return point with time left: reload the pinned
-+        // registers (the callee may have changed any) and go on there.
-+        c.I32ConstU(ppc);
-+        c.I32Load(machine.pc);
-+        c.I32ConstU(ret_pc);
-+        c.I32Eq();
-+        c.I32ConstU(ppc);
-+        c.I32Load(machine.downcount);
-+        c.I32Const(0);
-+        c.I32GtS();
-+        c.I32And();
-+        c.If();
-+        for (u32 r = 0; r < 32; r++)
-+          if (emitter.pinned & (1u << r))
-+            emitter.Reload(r);
-+        c.Br(loop_depth + 3 + fn_top_extra);
-+        c.End();
-+        c.I32Const(0);  // anything else: the dispatcher takes it from memory
-+        c.Return();
-+        c.End();  // $nocall
-+        c.End();
-+      }
-+      emitter.Flush(in_branch);
-+      // Called directly by another AOT function: return to it, don't chain.
-+      c.I32ConstU(depth_addr);
-+      c.I32Load();
-+      c.If();
-+      c.I32Const(0);
-+      c.Return();
-+      c.End();
++      // Anything else (out of time, a call, a branch out of the function)
++      // leaves through the function's one shared exit ($leave, after $top):
++      // here only the registers changed since they were last written back
++      // are (the fall-through keeps its state); a call tells it where it
++      // returns to.
++      emitter.Flush(true);
++      if (!s_wasm_dry)
++        s_aot_cnt[call ? 6 : 7]++;  // compile time: exits flagged as calls / not
++      c.I32ConstU(call && aot_calls ? ret_pc : 0);
++      c.LocalSet(L_RET);
++      c.Br(loop_depth + 1 + fn_top_extra);  // $leave (the jumps above are inside an `if`, one level deeper)
++      return;
 +    }
 +    if (!can_chain)
 +    {
@@ -6309,8 +6222,10 @@ index 0000000000..9ba03963d5
 +    for (u32 r = 0; r < 32; r++)
 +      if (pinned & (1u << r))
 +        emitter.Use(r);
-+    c.Loop();
-+    c.Block();
++    c.Loop();   // $resume: a function called from the shared exit came back here
++    c.Block();  // $leave: the shared exit follows it
++    c.Loop();   // $top
++    c.Block();  // $default
 +    for (size_t i = 0; i < nmem; i++)
 +      c.Block();
 +    std::vector<u32> table((fn->hi - fn->lo) / 4, static_cast<u32>(nmem));
@@ -6801,13 +6716,170 @@ index 0000000000..9ba03963d5
 +  }  // members
 +  if (fn)
 +  {
-+    c.End();  // $default: pc isn't the start of one of the function's blocks
++    c.End();  // $default: pc isn't the start of one of the function's blocks: leave
 +    emitter.loaded = pinned;
 +    emitter.dirty = pinned & pinned_written;
++    emitter.floaded = emitter.fdirty = 0;
 +    emitter.Flush();
 +    c.I32Const(0);
-+    c.Return();
++    c.LocalSet(L_RET);
++    c.Br(1);  // $leave
 +    c.End();  // $top
++    c.End();  // $leave
++    // The shared exit. Every way here has written back what it changed:
++    // memory is current.
++    emitter.Invalidate();
++    static const bool count = WebGLDebugFlag("DOLPHIN_AOT_COUNT", 0) != 0;
++    auto bump = [&](int i) {
++      if (!count)
++        return;
++      const u32 a = static_cast<u32>(reinterpret_cast<uintptr_t>(&s_aot_cnt[i]));
++      c.I32ConstU(a);
++      c.I32ConstU(a);
++      c.I32Load();
++      c.I32Const(1);
++      c.I32Add();
++      c.I32Store();
++    };
++    bump(0);  // every leave
++    c.LocalGet(L_RET);
++    c.If();
++    bump(1);  // a call
++    c.End();
++    // The compiled function for pc into L_E, else branch out of the
++    // enclosing block (`out` levels up).
++    auto lookup = [&](u32 out) {
++      c.I32ConstU(ppc);
++      c.I32Load(machine.pc);
++      c.LocalTee(L_V);
++      c.I32Const(2);
++      c.I32ShrU();
++      c.I32ConstU(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK);
++      c.I32And();
++      c.I32Const(2);
++      c.I32Shl();
++      c.I32ConstU(fast_map);
++      c.I32Add();
++      c.I32Load();
++      c.LocalTee(L_E);
++      c.I32Eqz();
++      c.BrIf(out);
++      c.LocalGet(L_E);
++      c.I32Load(offsetof(JitBlockData, effectiveAddress));
++      c.LocalGet(L_V);
++      c.I32Ne();
++      c.LocalGet(L_E);
++      c.I32Load(offsetof(JitBlockData, feature_flags));
++      c.I32ConstU(ppc);
++      c.I32Load(machine.feature_flags);
++      c.I32Ne();
++      c.I32Or();
++      c.BrIf(out);
++      c.LocalGet(L_E);
++      c.I32Load(offsetof(JitBlockData, normalEntry));
++      c.LocalTee(L_E);
++      c.I32Load();
++      c.I32ConstU(wasm_entry_cb);
++      c.I32Ne();
++      c.BrIf(out);
++    };
++    if (aot_calls)
++    {
++      // A call to another AOT function: call it right here (a wasm call);
++      // when it comes back to the return point with time left, reload the
++      // pinned registers (the callee may have changed any) and carry on
++      // there through the dispatch at the top.
++      c.LocalGet(L_RET);
++      c.If();
++      c.Block();  // $nocall
++      c.I32ConstU(depth_addr);
++      c.I32Load();
++      c.I32ConstU(AOT_MAX_CALL_DEPTH);
++      c.I32GeU();
++      c.I32ConstU(ppc);
++      c.I32Load(machine.downcount);
++      c.I32Const(0);
++      c.I32LeS();
++      c.I32Or();
++      c.BrIf(0);
++      lookup(0);
++      c.LocalGet(L_E);
++      c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, calls));
++      c.I32ConstU(WASM_JIT_AOT);
++      c.I32Ne();
++      c.BrIf(0);
++      c.LocalGet(L_E);
++      c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, fn));
++      c.LocalTee(L_E);
++      c.I32Eqz();
++      c.BrIf(0);
++      c.I32ConstU(depth_addr);
++      c.I32ConstU(depth_addr);
++      c.I32Load();
++      c.I32Const(1);
++      c.I32Add();
++      c.I32Store();
++      c.Loop();  // a callee may hand back another function to run
++      c.LocalGet(L_E);
++      c.CallIndirect(TYPE_I_V);
++      c.LocalTee(L_E);
++      c.BrIf(0);
++      c.End();
++      bump(2);  // called directly
++      c.I32ConstU(depth_addr);
++      c.I32ConstU(depth_addr);
++      c.I32Load();
++      c.I32Const(1);
++      c.I32Sub();
++      c.I32Store();
++      c.I32ConstU(ppc);
++      c.I32Load(machine.pc);
++      c.LocalGet(L_RET);
++      c.I32Eq();
++      c.I32ConstU(ppc);
++      c.I32Load(machine.downcount);
++      c.I32Const(0);
++      c.I32GtS();
++      c.I32And();
++      c.If();
++      emitter.Invalidate();
++      for (u32 r = 0; r < 32; r++)
++        if (pinned & (1u << r))
++          emitter.Use(r);
++      bump(3);  // resumed after a call
++      c.Br(3);  // $resume (if, $nocall, if)
++      c.End();
++      c.I32Const(0);  // anything else: the dispatcher takes it from memory
++      c.Return();
++      c.End();  // $nocall
++      c.End();
++    }
++    // Called directly by another AOT function, or out of time: back to the
++    // caller / the dispatcher.
++    c.I32ConstU(depth_addr);
++    c.I32Load();
++    c.I32ConstU(ppc);
++    c.I32Load(machine.downcount);
++    c.I32Const(0);
++    c.I32LeS();
++    c.I32Or();
++    c.If();
++    c.I32Const(0);
++    c.Return();
++    c.End();
++    // Else straight on to the next compiled code, if there is any (the
++    // dispatcher's loop calls what's returned).
++    c.Block();
++    lookup(0);
++    bump(4);  // chained on
++    c.LocalGet(L_E);
++    c.I32Load(sizeof(AnyCallback) + offsetof(WasmEntryOperands, fn));
++    c.Return();
++    c.End();
++    bump(5);  // to the dispatcher (nothing compiled there)
++    c.I32Const(0);
++    c.Return();
++    c.End();  // $resume
 +  }
 +  c.I32Const(0);  // not reached: every block ends in EndBlock
 +  out = std::move(c.bytes);
@@ -7221,6 +7293,11 @@ index 0000000000..9ba03963d5
 +  return now - s_aot_ready_since >= delay;
 +}
 +
++extern "C" EMSCRIPTEN_KEEPALIVE u32 dolphin_aot_counter(int i)
++{
++  return i >= 0 && i < 8 ? s_aot_cnt[i] : 0;
++}
++
 +void CachedInterpreter::AotOnClear()
 +{
 +  s_aot_ready_since = 0;
@@ -7579,6 +7656,16 @@ index 0000000000..9ba03963d5
 +        name_ptrs.push_back(nm.c_str());
 +      const std::vector<u8> module = BuildModuleMulti(
 +          {{L_I32_COUNT, I32}, {L_I64_COUNT, I64}, {L_F64_COUNT, F64}}, codes, name_ptrs);
++      // Debugging: the first few modules to /aotdump/<address>.wasm in the
++      // emulator's file system (FS.readFile from the page).
++      static int dumps = WebGLDebugFlag("DOLPHIN_AOT_DUMP", 0);
++      if (dumps > 0)
++      {
++        dumps--;
++        File::CreateDir("/aotdump");
++        File::IOFile f(fmt::format("/aotdump/{:08x}.wasm", items[0].lo), "wb");
++        f.WriteBytes(module.data(), module.size());
++      }
 +      if (dolphin_wasm_jit_install(module.data(), static_cast<int>(module.size()),
 +                                   static_cast<int>(n), items[0].lo) != static_cast<int>(n))
 +        return false;
