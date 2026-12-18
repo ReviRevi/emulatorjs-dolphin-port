@@ -1,6 +1,7 @@
 {
   "_comment": "Checksums each test DOL draws on rows 300/330 (\"rows\"), plus any other rows (\"extra\": row -> value). Equal with AOT on and off and with every DOLPHIN_* switch either way; scripts/regress.mjs checks them. docs/aot.md says what each covers.",
   "fpbench": { "rows": "c056 bd4f" },
+  "fsbench": { "rows": "35f7 4376" },
   "psqtest": { "rows": "f6cd 5bc8" },
   "transbench": { "rows": "9bd1 bb6b" },
   "judgebench": { "rows": "6f0c 5ad3" },

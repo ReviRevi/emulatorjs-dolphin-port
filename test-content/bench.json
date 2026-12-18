@@ -1,0 +1,11 @@
+{
+  "_comment": "The benchmark DOLs scripts/benchmark.mjs times (each keeps working forever after its checksum, so the emulated CPU never idles). What each stands for: docs/aot.md, Benchmark.",
+  "cpubench": { "what": "integer ALU work in plain C" },
+  "fpbench": { "what": "scalar float/double and paired singles" },
+  "fsbench": { "what": "board-game shaped: short blocks, struct loads/stores, calls through tables, a paired-single matrix leaf" },
+  "judgebench": { "what": "list walks calling a judge function through a pointer" },
+  "jumpbench": { "what": "2048 small blocks jumping to each other with b / bc" },
+  "lcbench": { "what": "locked-cache loads and stores" },
+  "retbench": { "what": "calls and returns" },
+  "transbench": { "what": "64 leaf functions called through a table" }
+}
