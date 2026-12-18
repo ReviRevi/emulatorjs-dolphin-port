@@ -476,3 +476,15 @@ CPU register (npc and downcount live in memory) and always returns nonzero,
 so it's now just the call. Part of `DOLPHIN_WASM_JIT_LEAN_FALLBACK`.
 0.5-1.5 M calls per run in the MSB/WW/Fortune Street exit counts. Test
 checksums unchanged; nantest's idle loop (385 k CheckIdle calls) correct.
+
+## Exact helpers and plain SPRs (aot-next, after ce20e91)
+
+Three exact changes, driven by the exit reports (WW `ps_madds0` 19%, `mtspr`/`mfspr` 10–15% in every game):
+
+- **Single-precision multiply-add, the cases the inline fast path can't do** (an `a` operand with more than 25 low mantissa bits set, i.e. not single precision, or the result tie the Interpreter corrects): instead of a full Interpreter fallback (write registers back, re-decode, compute both halves with all FPSCR bookkeeping, reload), the compiled code calls `WasmJitMaddSingle<sub>` — the value part of `NI_madd_msub<sub, true>` verbatim (Force25Bit(c), `std::fma`, tie fix-up) — through the function table with the operands from locals, and applies the existing inline NaN/infinity rules to the result. The other half of a paired op stays on its fast path.
+- **Force25Bit on a subnormal double** now calls the Interpreter's own `Force25Bit` (it normalizes first). The inline version only reproduced the normal-number path; this was a small pre-existing inexactness.
+- **mfspr/mtspr**: every SPR the Interpreter treats as plain storage is now compiled inline (behind the same MSR.PR check): mfspr except DEC, TL, TU, WPAR, IABR, UPMC1–4; mtspr except TL, TU, TL_W, TU_W, PVR, HID0/1/2/4, WPAR, DMAL, L2CR, DEC, SDR, MMCR0/1, THRM1–3 and the BATs. This covers the SRR0/SRR1 writes before every `rfi`, DAR/DSISR, etc.
+
+Switches (default on): `DOLPHIN_WASM_JIT_EXACT_HELPERS`, `DOLPHIN_WASM_JIT_PLAIN_SPRS`.
+
+Test: `test-content/maddtest` — multiply-adds/multiplies (ps and scalar, 11 ops) on full-precision, subnormal and near-tie doubles, both halves and FPSCR (FPRF masked), plus SRR0/SRR1/DAR/DSISR round trips. Interpreter = JIT = AOT, helpers on and off: `3f4e 9c19`. In it, `mtspr`/`mfspr` exits go 10.4M → 0 each and the multiply-add slow paths disappear. All earlier regression checksums and nantest (aggregate and per-op) unchanged.

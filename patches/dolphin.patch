@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..505dfcd7ea
+index 0000000000..fe37e14853
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6206 @@
+@@ -0,0 +1,6325 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2508,6 +2508,7 @@ index 0000000000..505dfcd7ea
 +#include "Common/FloatUtils.h"
 +#include "Core/PowerPC/Interpreter/Interpreter.h"
 +#include "Core/PowerPC/PPCTables.h"
++#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 +#include "Core/PowerPC/PowerPC.h"
 +#include "Common/FileUtil.h"
 +#include "Common/IOFile.h"
@@ -2754,6 +2755,45 @@ index 0000000000..505dfcd7ea
 +  if (f & (FL_IN_FLOAT_D | FL_OUT_FLOAT_D))
 +    fprs |= 1u << inst.FD;
 +  return true;
++}
++
++// The Interpreter's float formulas, called from compiled code for the cases
++// its inline versions don't cover (same code, same results; no exception
++// handling here: the compiled code applies the NaN/infinity rules to the
++// value). All (f64, f64, f64) -> f64, through the function table.
++// DOLPHIN_WASM_JIT_EXACT_HELPERS=0: those cases go to the Interpreter.
++static bool s_exact_helpers = true;
++static double WasmJitForce25Bit(double c, double, double)
++{
++  return Force25Bit(c);  // including its subnormal-double path
++}
++// NI_madd_msub<sub, true>'s value: fma(a, Force25Bit(c), +-b), corrected
++// where rounding to double then to single would differ from one rounding.
++template <bool sub>
++static double WasmJitMaddSingle(double a, double c, double b)
++{
++  const double c_round = Force25Bit(c);
++  const double b_sign = sub ? -b : b;
++  double value = std::fma(a, c_round, b_sign);
++  const u64 result_bits = std::bit_cast<u64>(value);
++  const u64 D_MASK = 0x000000001fffffff;
++  const u64 EVEN_TIE = 0x0000000010000000;
++  if ((result_bits & D_MASK) == EVEN_TIE)
++  {
++    const double a_prime = b_sign - value;
++    const double b_prime = value + a_prime;
++    const double delta_a = std::fma(a, c_round, a_prime);
++    const double delta_b = b_sign - b_prime;
++    const double error = delta_a + delta_b;
++    if (error != 0.0)
++    {
++      if ((error > 0.0) == (value > 0.0))
++        value = std::bit_cast<double>(result_bits + 1);
++      else
++        value = std::bit_cast<double>(result_bits - 1);
++    }
++  }
++  return value;
 +}
 +
 +class Emitter
@@ -3308,10 +3348,35 @@ index 0000000000..505dfcd7ea
 +    c.I32ConstU(mask);
 +    c.I32And();
 +  }
-+  // Force25Bit (Interpreter_FPUtils.h), normal-number path: round the
-+  // mantissa to 25 bits. Pushes the result. (The subnormal-double path is
-+  // not reproduced; GameCube values never get there.)
++  // Force25Bit (Interpreter_FPUtils.h): round the mantissa to 25 bits.
++  // Pushes the result. A subnormal double (rounded at a different bit) goes
++  // to the Interpreter's own Force25Bit.
 +  void Force25Bit(u32 local_f64)
++  {
++    if (s_exact_helpers)
++    {
++      c.LocalGet(local_f64);
++      c.I64ReinterpretF64();
++      c.I64Const(0x7FFFFFFFFFFFFFFFLL);
++      c.I64And();
++      c.I64Const(1);
++      c.I64Sub();
++      c.I64Const(0x000FFFFFFFFFFFFFLL);
++      c.I64LtU();  // 0 < |c| < smallest normal double
++      c.If(WasmJit::F64);
++      c.LocalGet(local_f64);
++      c.F64Const(0.0);
++      c.F64Const(0.0);
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitForce25Bit)));
++      c.CallIndirect(WasmJit::TYPE_F_FFF);
++      c.Else();
++      Force25BitNormal(local_f64);
++      c.End();
++      return;
++    }
++    Force25BitNormal(local_f64);
++  }
++  void Force25BitNormal(u32 local_f64)
 +  {
 +    c.LocalGet(local_f64);
 +    c.I64ReinterpretF64();
@@ -3916,6 +3981,7 @@ index 0000000000..505dfcd7ea
 +static bool s_nan_inline = true;  // DOLPHIN_WASM_JIT_NAN_INLINE
 +static bool s_inf_rules = true;   // DOLPHIN_WASM_JIT_INF_RULES
 +static bool s_psq_dyn = true;     // DOLPHIN_WASM_JIT_PSQ_DYNAMIC
++static bool s_plain_sprs = true;  // DOLPHIN_WASM_JIT_PLAIN_SPRS
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -4168,27 +4234,51 @@ index 0000000000..505dfcd7ea
 +      // a * Force25Bit(c) is exact in a double when a has at most 28
 +      // significant bits (always, for single-precision values), and then
 +      // a * c + b rounds once, like the fma. Otherwise: Interpreter.
-+      e.PushPSBits(fa, ha);
-+      c.I64Const(0x1FFFFFF);
-+      c.I64And();
-+      c.I64Const(0);
-+      c.I64Ne();
-+      c.BrIf(0);
-+      e.PushPS(fc, hc);
-+      c.LocalSet(L_F5);
-+      e.PushPS(fa, ha);
-+      e.Force25Bit(L_F5);
-+      c.F64Mul();
-+      e.PushPS(fb, hb);
-+      op == Op::Madd ? c.F64Add() : c.F64Sub();
-+      c.LocalTee(dst);
-+      // the tie case the Interpreter corrects: (bits & 0x1fffffff) == 0x10000000
-+      c.I64ReinterpretF64();
-+      c.I64Const(0x1fffffff);
-+      c.I64And();
-+      c.I64Const(0x10000000);
-+      c.I64Eq();
-+      c.BrIf(0);
++      // Otherwise (a with more bits, or the tie case the Interpreter
++      // corrects: (bits & 0x1fffffff) == 0x10000000): its formula, called.
++      {
++        const u32 x = s_exact_helpers ? 1 : 0;  // blocks around the fast path
++        if (x)
++        {
++          c.Block();  // $madd
++          c.Block();  // $exact
++        }
++        e.PushPSBits(fa, ha);
++        c.I64Const(0x1FFFFFF);
++        c.I64And();
++        c.I64Const(0);
++        c.I64Ne();
++        c.BrIf(0);
++        e.PushPS(fc, hc);
++        c.LocalSet(L_F5);
++        e.PushPS(fa, ha);
++        e.Force25Bit(L_F5);
++        c.F64Mul();
++        e.PushPS(fb, hb);
++        op == Op::Madd ? c.F64Add() : c.F64Sub();
++        c.LocalTee(dst);
++        c.I64ReinterpretF64();
++        c.I64Const(0x1fffffff);
++        c.I64And();
++        c.I64Const(0x10000000);
++        c.I64Eq();
++        c.BrIf(0);
++        if (x)
++        {
++          c.Br(1);    // $madd
++          c.End();    // $exact
++          e.PushPS(fc, hc);
++          c.LocalSet(L_F5);
++          e.PushPS(fa, ha);
++          c.LocalGet(L_F5);
++          e.PushPS(fb, hb);
++          c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(
++              op == Op::Madd ? &WasmJitMaddSingle<false> : &WasmJitMaddSingle<true>)));
++          c.CallIndirect(WasmJit::TYPE_F_FFF);
++          c.LocalSet(dst);
++          c.End();  // $madd
++        }
++      }
 +      break;
 +    }
 +    // A NaN result: the Interpreter's rules inline (NI_add/sub/mul/div,
@@ -5975,8 +6065,35 @@ index 0000000000..505dfcd7ea
 +    const u32 index = xo == 339 ? (((spr & 0x1F) << 5) + ((spr >> 5) & 0x1F)) :
 +                                  ((inst.SPRU << 5) | (inst.SPRL & 0x1F));
 +    const bool user = index == SPR_LR || index == SPR_CTR || index == SPR_XER;
++    // Interpreter::mfspr / mtspr: the SPRs with side effects (their switch
++    // cases); every other one is plain storage (behind the MSR.PR check).
++    auto mf_special = [](u32 i) {
++      return i == SPR_DEC || i == SPR_TL || i == SPR_TU || i == SPR_WPAR || i == SPR_IABR ||
++             (i >= SPR_UPMC1 && i <= SPR_UPMC4);
++    };
++    auto mt_special = [](u32 i) {
++      switch (i)
++      {
++      case SPR_TL: case SPR_TU: case SPR_TL_W: case SPR_TU_W: case SPR_PVR:
++      case SPR_HID0: case SPR_HID1: case SPR_HID2: case SPR_HID4: case SPR_WPAR:
++      case SPR_DMAL: case SPR_L2CR: case SPR_DEC: case SPR_SDR:
++      case SPR_MMCR0: case SPR_MMCR1: case SPR_THRM1: case SPR_THRM2: case SPR_THRM3:
++      case SPR_DBAT0L: case SPR_DBAT0U: case SPR_DBAT1L: case SPR_DBAT1U:
++      case SPR_DBAT2L: case SPR_DBAT2U: case SPR_DBAT3L: case SPR_DBAT3U:
++      case SPR_DBAT4L: case SPR_DBAT4U: case SPR_DBAT5L: case SPR_DBAT5U:
++      case SPR_DBAT6L: case SPR_DBAT6U: case SPR_DBAT7L: case SPR_DBAT7U:
++      case SPR_IBAT0L: case SPR_IBAT0U: case SPR_IBAT1L: case SPR_IBAT1U:
++      case SPR_IBAT2L: case SPR_IBAT2U: case SPR_IBAT3L: case SPR_IBAT3U:
++      case SPR_IBAT4L: case SPR_IBAT4U: case SPR_IBAT5L: case SPR_IBAT5U:
++      case SPR_IBAT6L: case SPR_IBAT6U: case SPR_IBAT7L: case SPR_IBAT7U:
++        return true;
++      default:
++        return false;
++      }
++    };
 +    const bool plain = user || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
-+                       (index >= SPR_SPRG0 && index < SPR_SPRG0 + 4);
++                       (index >= SPR_SPRG0 && index < SPR_SPRG0 + 4) ||
++                       (s_plain_sprs && (xo == 339 ? !mf_special(index) : !mt_special(index)));
 +    if (!plain)
 +      return false;  // side effects: Interpreter
 +    // Supervisor-only SPRs: in user mode (MSR.PR) the Interpreter raises the
@@ -6398,6 +6515,8 @@ index 0000000000..505dfcd7ea
 +  s_nan_inline = WebGLDebugFlag("DOLPHIN_WASM_JIT_NAN_INLINE", 1) != 0;
 +  s_inf_rules = WebGLDebugFlag("DOLPHIN_WASM_JIT_INF_RULES", 1) != 0;
 +  s_psq_dyn = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_DYNAMIC", 1) != 0;
++  s_plain_sprs = WebGLDebugFlag("DOLPHIN_WASM_JIT_PLAIN_SPRS", 1) != 0;
++  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
 +  s_psq_quant = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_QUANT", 1) != 0;
