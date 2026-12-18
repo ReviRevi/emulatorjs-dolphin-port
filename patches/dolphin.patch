@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..bfc6551255
+index 0000000000..a2c121bb12
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6803 @@
+@@ -0,0 +1,6956 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2825,11 +2825,38 @@ index 0000000000..bfc6551255
 +// current time base, written to TL and TU, then the half asked for), without
 +// handing the whole instruction to the Interpreter.
 +static Core::System* s_helper_system;
++// DOLPHIN_WASM_JIT_SINGLE_DENORMAL: stfs of a value that is subnormal as a single, inline
++static bool s_single_denormal = true;
 +static u32 WasmJitReadTimeBase(u32 index, u32)
 +{
 +  Core::System& system = *s_helper_system;
 +  system.GetPowerPC().WriteFullTimeBaseValue(system.GetSystemTimers().GetFakeTimeBase());
 +  return system.GetPPCState().spr[index];
++}
++
++// A load/store's slow path without the Interpreter: the MMU access its
++// lbz/lhz/lwz/stb/sth/stw does (m_mmu.Read<T>(EA) / Write<T>(rS, EA)); the
++// caller writes rD/rA unless a DSI exception is pending, as it does.
++static u32 WasmJitMemRead(u32 ea, u32 size)
++{
++  PowerPC::MMU& mmu = s_helper_system->GetMMU();
++  switch (size)
++  {
++  case 1: return mmu.Read<u8>(ea);
++  case 2: return mmu.Read<u16>(ea);
++  default: return mmu.Read<u32>(ea);
++  }
++}
++static u32 WasmJitMemWrite(u32 ea, u32 value, u32 size)
++{
++  PowerPC::MMU& mmu = s_helper_system->GetMMU();
++  switch (size)
++  {
++  case 1: mmu.Write<u8>(value, ea); break;
++  case 2: mmu.Write<u16>(value, ea); break;
++  default: mmu.Write<u32>(value, ea); break;
++  }
++  return 0;
 +}
 +
 +// mtspr DMAL (after the value is stored): Interpreter::mtspr's DMAL case, the
@@ -3588,6 +3615,7 @@ index 0000000000..bfc6551255
 +    c.I64Const(0);
 +    c.I64Ne();
 +    c.I32And();
++    const bool denormal_inline = !ftz && s_single_denormal;
 +    if (ftz)
 +    {
 +      c.If(WasmJit::I32);
@@ -3597,6 +3625,32 @@ index 0000000000..bfc6551255
 +      c.I32WrapI64();
 +      c.I32ConstU(0x80000000);
 +      c.I32And();
++      c.Else();
++    }
++    else if (denormal_inline)
++    {
++      // ConvertToSingle's denormal case (874 <= exp <= 896):
++      // ((0x80000000 | ((x & DOUBLE_FRAC) >> 21)) >> (905 - exp)) | sign
++      c.If(WasmJit::I32);
++      c.LocalGet(x);
++      c.I64Const(0x000FFFFFFFFFFFFFLL);
++      c.I64And();
++      c.I64Const(21);
++      c.I64ShrU();
++      c.I32WrapI64();
++      c.I32ConstU(0x80000000);
++      c.I32Or();
++      c.I32ConstU(905);
++      c.LocalGet(L_T);
++      c.I32Sub();
++      c.I32ShrU();
++      c.LocalGet(x);
++      c.I64Const(32);
++      c.I64ShrU();
++      c.I32WrapI64();
++      c.I32ConstU(0x80000000);
++      c.I32And();
++      c.I32Or();
 +      c.Else();
 +    }
 +    else
@@ -3617,7 +3671,7 @@ index 0000000000..bfc6551255
 +    c.I32ConstU(0x3fffffff);
 +    c.I32And();
 +    c.I32Or();
-+    if (ftz)
++    if (ftz || denormal_inline)
 +      c.End();
 +  }
 +  void Bswap64()  // i64 on the stack
@@ -4044,6 +4098,8 @@ index 0000000000..bfc6551255
 +static bool s_inline_hid0 = true;   // DOLPHIN_WASM_JIT_INLINE_HID0
 +static bool s_inline_dmal = true;   // DOLPHIN_WASM_JIT_INLINE_DMAL
 +static bool s_hle_syscall = true;   // DOLPHIN_WASM_JIT_HLE_SYSCALL
++static bool s_direct_slow = true;   // DOLPHIN_WASM_JIT_DIRECT_SLOW
++static bool s_gp_update = true;     // DOLPHIN_WASM_JIT_GP_UPDATE
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -4145,6 +4201,8 @@ index 0000000000..bfc6551255
 +{
 +  if ((ea & 0x3FFF0000) == 0x0C000000)  // 0xCC00xxxx (and 0x0C00xxxx in real mode)
 +    return ea & ~1u;
++  if ((ea & 0x3F000000) == 0x0D000000)  // Wii: Hollywood (0xCD00xxxx, 0xCD80xxxx)
++    return ea & ~1u;
 +  return (ea & 0xFF000000) | 1;
 +}
 +void WasmJitCountSlow(u32 inst_ptr, u32 name)
@@ -4152,8 +4210,28 @@ index 0000000000..bfc6551255
 +  const UGeckoInstruction inst = *reinterpret_cast<const UGeckoInstruction*>(inst_ptr);
 +  s_slow_where[{reinterpret_cast<const char*>(name), SlowWhereKey(SlowAddress(inst))}]++;
 +}
++// The same, when compiled code has the effective address itself (direct slow paths).
++void WasmJitCountSlowEA(u32 ea, u32 name)
++{
++  s_slow_where[{reinterpret_cast<const char*>(name), SlowWhereKey(ea)}]++;
++}
++// "lhz (direct)": exit report name for a slow path done through the MMU
++// without the Interpreter (interned: counters compare names by pointer).
++const char* DirectSlowName(UGeckoInstruction inst)
++{
++  static std::map<std::string, std::string> names;
++  const char* base = PPCTables::GetInstructionName(inst, 0);
++  if (!base)
++    return nullptr;
++  auto it = names.find(base);
++  if (it == names.end())
++    it = names.emplace(base, fmt::format("{} (direct)", base)).first;
++  return it->second.c_str();
++}
 +std::string SlowWhereName(u32 key)
 +{
++  if ((key & 1) == 0 && ((key >> 24) & 0x3F) == 0x0D)
++    return fmt::format("{:08X} (Wii hardware)", key);
 +  if (key & 1)
 +  {
 +    const u32 top = key >> 24;
@@ -4902,9 +4980,11 @@ index 0000000000..bfc6551255
 +        e.StoreHost(4, L_V);
 +        break;
 +      }
++      if (update)  // stfsu, psq_stu etc.: rA = EA, as on the RAM path below
++        e.SetGPRFromLocal(inst.RA, L_EA);
 +      e.GatherPipeEnd(bytes, 2 + extra);  // If -> (extra) -> $slow -> $done
 +    };
-+    const bool gp_store = store && !update;
++    const bool gp_store = store && (!update || s_gp_update);
 +    if (gp_store && !s_gp_last)
 +      gp(0);
 +    e.Translate(size, store, 0, gp_store && s_gp_last ? &gp : nullptr);
@@ -5764,9 +5844,11 @@ index 0000000000..bfc6551255
 +    const std::function<void(u32)> gp = [&](u32 extra) {
 +      e.GatherPipeBegin();
 +      e.StoreHost(size, Local::L_V);
++      if (update)  // stwu etc.: rA = EA, as on the RAM path below
++        e.SetGPRFromLocal(ra, Local::L_EA);
 +      e.GatherPipeEnd(size, 2 + extra);  // If -> (extra) -> $slow -> $done
 +    };
-+    const bool gp_store = store && !update;
++    const bool gp_store = store && (!update || s_gp_update);
 +    if (gp_store && !s_gp_last)
 +      gp(0);
 +    e.Translate(size, store, 0, gp_store && s_gp_last ? &gp : nullptr);
@@ -5787,14 +5869,82 @@ index 0000000000..bfc6551255
 +    // The fast path's writes to rD/rA didn't happen on this path.
 +    e.loaded = loaded0;
 +    e.dirty = dirty0;
-+    if (!e.FlushFor(inst))
-+      e.Flush(true);
-+    fallback();
-+    if (!store)
-+      e.Reload(rd);
-+    if (update)
-+      e.Reload(ra);
-+    c.End();  // $done
++    if (s_direct_slow)
++    {
++      // What the Interpreter's lbz/lhz/lha/lwz/stb/sth/stw (and their
++      // update/indexed forms) do, from the locals: m_mmu.Read<T>(EA) /
++      // Write<T>(rS, EA) — hardware registers, the EFB, page-table
++      // translation, page crossings, uncached small stores all happen in
++      // there — then rD (sign-extended for lha) and rA = EA only if no DSI
++      // exception is pending. No register write-back, re-decode or reload.
++      const u32 off_exceptions = static_cast<u32>(offsetof(PowerPC::PowerPCState, Exceptions));
++      if (s_exit_count)
++      {
++        const char* name = DirectSlowName(inst);
++        if (name)
++        {
++          const u32 a = static_cast<u32>(reinterpret_cast<uintptr_t>(ExitCounter(name, false)));
++          c.I32ConstU(a);
++          c.I32ConstU(a);
++          c.I32Load();
++          c.I32Const(1);
++          c.I32Add();
++          c.I32Store();
++          c.LocalGet(Local::L_EA);
++          c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(name)));
++          c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitCountSlowEA)));
++          c.CallIndirect(WasmJit::TYPE_V_II);
++        }
++      }
++      if (!store)
++        e.Use(rd);
++      if (update)
++        e.Use(ra);
++      if (store)
++      {
++        c.LocalGet(Local::L_EA);
++        c.LocalGet(Local::L_V);
++        c.I32Const(static_cast<s32>(size));
++        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitMemWrite)));
++        c.CallIndirect(WasmJit::TYPE_I_III);
++        c.Drop();
++      }
++      else
++      {
++        c.LocalGet(Local::L_EA);
++        c.I32Const(static_cast<s32>(size));
++        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitMemRead)));
++        c.CallIndirect(WasmJit::TYPE_I_II);
++        c.LocalSet(Local::L_V);
++      }
++      c.I32ConstU(e.m.ppc);
++      c.I32Load(off_exceptions);
++      c.I32Const(EXCEPTION_DSI);
++      c.I32And();
++      c.I32Eqz();
++      c.If();
++      if (!store)
++        e.SetGPR(rd, [&] {
++          c.LocalGet(Local::L_V);
++          if (sign)
++            c.I32Extend16S();
++        });
++      if (update)
++        e.SetGPRFromLocal(ra, Local::L_EA);
++      c.End();
++      c.End();  // $done
++    }
++    else
++    {
++      if (!e.FlushFor(inst))
++        e.Flush(true);
++      fallback();
++      if (!store)
++        e.Reload(rd);
++      if (update)
++        e.Reload(ra);
++      c.End();  // $done
++    }
 +    if (!store)
 +    {
 +      e.loaded |= 1u << rd;
@@ -6838,6 +6988,9 @@ index 0000000000..bfc6551255
 +  s_inline_hid0 = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_HID0", 1) != 0;
 +  s_inline_dmal = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_DMAL", 1) != 0;
 +  s_hle_syscall = WebGLDebugFlag("DOLPHIN_WASM_JIT_HLE_SYSCALL", 1) != 0;
++  s_direct_slow = WebGLDebugFlag("DOLPHIN_WASM_JIT_DIRECT_SLOW", 1) != 0;
++  s_gp_update = WebGLDebugFlag("DOLPHIN_WASM_JIT_GP_UPDATE", 1) != 0;
++  s_single_denormal = WebGLDebugFlag("DOLPHIN_WASM_JIT_SINGLE_DENORMAL", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;

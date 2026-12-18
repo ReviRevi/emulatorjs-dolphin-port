@@ -558,3 +558,16 @@ Otherwise the Interpreter, as before. `isync`/`sync` are no-ops in Dolphin. The 
 Switch: `DOLPHIN_WASM_JIT_HLE_SYSCALL` (default on).
 
 Test: `test-content/sctest` — installs the handler, 200000 `sc` with MSR FE0/FE1/RI varied, every 997th with the handler patched (dcbst/icbi) so the real path runs; r9, r10, SRR0, SRR1, MSR, HID0 checksummed. Then 100000 `sc` with decrementer interrupts on (a counting handler at 0x900): the interrupt count and a time base sum depend only on cycle accounting. Inline on = off, AOT on and off: `081d 79c6`, 195 interrupts, time base sum `04f7`. In it, `sc` exits go 1,036,020 → 38,579 and `rfi` 875,732 → 38,243 (the rest: the patched handler and slice ends). All earlier checksums unchanged.
+
+## Load/store slow paths through the MMU directly; gather-pipe update forms; stfs of single subnormals
+
+From the exit reports with addresses: nearly every remaining load/store slow path is a hardware register — TP ~30% of its exits on the DSP mailboxes/control (`CC005000…500A`), PI's interrupt cause/mask, VI, SI, EXI; Fortune Street the same plus Wii IPC (`CD00xxxx`); TTYD 57% one register, PE_TOKEN (`CC00100E`). Each was a whole-instruction Interpreter fallback (write back every cached register, re-decode, reload). Two more TP holes: `stwu` into the gather pipe (7.6%) and `stfs` to plain RAM (7.6%).
+
+- **Slow paths direct.** The integer loads/stores (`lbz lhz lha lwz stb sth stw`, update and indexed forms) now handle their slow path the way the Interpreter's own functions do, from the locals: `m_mmu.Read<T>(EA)` / `Write<T>(rS, EA)` (through `WasmJitMemRead`/`WasmJitMemWrite`) — hardware registers, the EFB, Wii hardware, page-table translation, page crossings and cache-inhibited small stores all happen inside — then rD (sign-extended for `lha`) and rA = EA only if no DSI exception is pending, exactly as `Interpreter::lhz` etc. No register write-back or reload, no re-decode. The exit report counts them as e.g. `slow path: lhz (direct)`, with their addresses.
+- **Gather pipe, update forms.** `stwu`, `stwux`, `stfsu`, `psq_stu` etc. into the gather pipe were kept off its fast path (`gp_store = store && !update`); the fast path now also sets rA = EA, as the RAM path does.
+- **stfs of a value that is subnormal as a single** (double exponent 874..896): `ConvertToSingle`'s formula for that case — `((0x80000000 | (frac >> 21)) >> (905 - exp)) | sign` — is now inline instead of a slow path.
+- The address labels also show Wii hardware (`0xCD00xxxx`, `0xCD80xxxx`) exactly.
+
+Switches (default on): `DOLPHIN_WASM_JIT_DIRECT_SLOW`, `DOLPHIN_WASM_JIT_GP_UPDATE`, `DOLPHIN_WASM_JIT_SINGLE_DENORMAL`.
+
+Test: `test-content/memtest` — slow paths (uncached halfword/byte stores, page-crossing word/`lha` and update forms through the uncached mirror with rA checked, PI interrupt mask written and read back, EFB peeks), 60000 `stfs`/`stfsx`/`stfsu` with double exponents 870–900, and `stwu`/`stfsu`/`stwux` into the gather pipe with rA and the PI FIFO write pointer checked. Old paths (the build before) = each switch on = each off, AOT on and off: `cfc6 320f` (sections `9f6e`, `2311`, `a51f`). In it, every integer slow path is `(direct)`, the stfs slow paths (40k) and gather-pipe update stores (9.6k) are gone. All earlier checksums unchanged.

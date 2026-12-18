@@ -1,49 +1,18 @@
 {
   "_comment": "Checksums each test DOL draws on rows 300/330 (\"rows\"), plus any other rows (\"extra\": row -> value). Equal with AOT on and off and with every DOLPHIN_* switch either way; scripts/regress.mjs checks them. docs/aot.md says what each covers.",
-  "fpbench": {
-    "rows": "c056 bd4f"
-  },
-  "psqtest": {
-    "rows": "f6cd 5bc8"
-  },
-  "transbench": {
-    "rows": "9bd1 bb6b"
-  },
-  "judgebench": {
-    "rows": "6f0c 5ad3"
-  },
-  "retbench": {
-    "rows": "9a27 ac32"
-  },
-  "lcbench": {
-    "rows": "bf7d c32a"
-  },
-  "ptrtest": {
-    "rows": "8aef 1004"
-  },
-  "savetest": {
-    "rows": "c84e 9bde"
-  },
-  "reltest": {
-    "rows": "fa10 1319"
-  },
-  "maddtest": {
-    "rows": "3f4e 9c19"
-  },
-  "exctest": {
-    "rows": "5546 3945"
-  },
-  "sprtest": {
-    "rows": "4580 fba3"
-  },
-  "dmatest": {
-    "rows": "de71 abd7"
-  },
-  "sctest": {
-    "rows": "081d 79c6",
-    "extra": {
-      "360": "00c3",
-      "390": "04f7"
-    }
-  }
+  "fpbench": { "rows": "c056 bd4f" },
+  "psqtest": { "rows": "f6cd 5bc8" },
+  "transbench": { "rows": "9bd1 bb6b" },
+  "judgebench": { "rows": "6f0c 5ad3" },
+  "retbench": { "rows": "9a27 ac32" },
+  "lcbench": { "rows": "bf7d c32a" },
+  "ptrtest": { "rows": "8aef 1004" },
+  "savetest": { "rows": "c84e 9bde" },
+  "reltest": { "rows": "fa10 1319" },
+  "maddtest": { "rows": "3f4e 9c19" },
+  "exctest": { "rows": "5546 3945" },
+  "sprtest": { "rows": "4580 fba3" },
+  "dmatest": { "rows": "de71 abd7" },
+  "sctest": { "rows": "081d 79c6", "extra": { "360": "00c3", "390": "04f7" } },
+  "memtest": { "rows": "cfc6 320f", "extra": { "200": "9f6e", "230": "2311", "260": "a51f" } }
 }
