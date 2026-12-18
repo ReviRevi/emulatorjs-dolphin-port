@@ -2474,7 +2474,7 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..229a9f9a4b
+index 0000000000..96f0c498b8
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 @@ -0,0 +1,7445 @@
@@ -9268,7 +9268,7 @@ index 0000000000..229a9f9a4b
 +// DOLPHIN_AOT_PROFILE=1: the counters, per function (recompiles of the same
 +// function summed), most instructions first. EJS_emulator.Module.
 +// _dolphin_aot_profile_report(n) prints the totals and the top n (default 60)
-+// as lines a script can read back (scripts/traceprof.py joins them with a
++// as lines a script can read back (scripts/aotprof.py joins them with a
 +// trace's time per function).
 +extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_aot_profile_report(int n)
 +{
@@ -10778,7 +10778,7 @@ index 159e6a622e..d86c005ebc 100644
    Input.cpp
    Log.cpp
 diff --git a/Source/Core/DolphinLibretro/Common/Options.cpp b/Source/Core/DolphinLibretro/Common/Options.cpp
-index c462af679d..0e5fcc5b47 100644
+index c462af679d..b728a37f9a 100644
 --- a/Source/Core/DolphinLibretro/Common/Options.cpp
 +++ b/Source/Core/DolphinLibretro/Common/Options.cpp
 @@ -131,6 +131,22 @@ static struct retro_core_option_v2_definition option_defs[] = {
@@ -10804,7 +10804,7 @@ index c462af679d..0e5fcc5b47 100644
    {
      Libretro::Options::core::CPU_CLOCK_RATE,
      "Core > CPU Clock Rate",
-@@ -757,6 +773,21 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -757,6 +773,20 @@ static struct retro_core_option_v2_definition option_defs[] = {
      },
      "enabled"
    },
@@ -10812,21 +10812,20 @@ index c462af679d..0e5fcc5b47 100644
 +    Libretro::Options::sysconf::GC_CAMERA_X,
 +    "System Configuration > GameCube Camera Stick Left/Right",
 +    "GameCube Camera Stick Left/Right",
-+    "Left/right on the right stick (the GameCube C-stick). Some games move the camera the opposite way to modern games (The Wind Waker, Twilight Princess): Automatic swaps it for those. Never swapped automatically where the C-stick does something else (e.g. Smash Bros. attacks).",
++    "Left/right on the right stick (the GameCube C-stick), as on the GameCube; Swapped reverses it (some players prefer it for camera control).",
 +    nullptr,
 +    CATEGORY_SYSCONF,
 +    {
-+      { "auto",     "Automatic (per game)" },
 +      { "normal",   "Normal" },
 +      { "inverted", "Swapped" },
 +      { nullptr, nullptr }
 +    },
-+    "auto"
++    "normal"
 +  },
    {
      Libretro::Options::sysconf::WIIMOTE_CONTINUOUS_SCANNING,
      "System Configuration > Wiimote Continuous Scanning",
-@@ -1180,6 +1211,23 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -1180,6 +1210,23 @@ static struct retro_core_option_v2_definition option_defs[] = {
      },
      "0"
    },
@@ -10850,7 +10849,7 @@ index c462af679d..0e5fcc5b47 100644
    {
      Libretro::Options::gfx_enhancements::FORCE_TRUE_COLOR,
      "Graphics > Enhancements > Force True Color",
-@@ -1517,10 +1565,11 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -1517,10 +1564,11 @@ static struct retro_core_option_v2_definition option_defs[] = {
      Libretro::Options::wiimote::DEFAULT_DEVICE,
      "WiiMote > Device",
      "Device",
@@ -10863,7 +10862,7 @@ index c462af679d..0e5fcc5b47 100644
        { "frontend",               "Set per port" },
        { "upright",                "WiiMote (upright)" },
        { "sideways",               "WiiMote (sideways)" },
-@@ -1536,7 +1585,7 @@ static struct retro_core_option_v2_definition option_defs[] = {
+@@ -1536,7 +1584,7 @@ static struct retro_core_option_v2_definition option_defs[] = {
        { "gamecube",               "GameCube Controller" },
        { nullptr, nullptr }
      },
@@ -10872,7 +10871,7 @@ index c462af679d..0e5fcc5b47 100644
    },
    {
      Libretro::Options::wiimote::HOTKEY_SIDEWAYS_TOGGLE,
-@@ -2288,8 +2337,14 @@ void CheckForUpdatedVariables()
+@@ -2288,8 +2336,14 @@ void CheckForUpdatedVariables()
          entry.has_bool = true;
        }
  
@@ -11089,7 +11088,7 @@ index 56b35c4312..cf40c73e54 100644
  void Host_Message(HostMessageID id)
  {
 diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
-index 4ced7bf525..7c8087d0c9 100644
+index 4ced7bf525..f052981ee5 100644
 --- a/Source/Core/DolphinLibretro/Input.cpp
 +++ b/Source/Core/DolphinLibretro/Input.cpp
 @@ -19,6 +19,7 @@
@@ -11151,7 +11150,7 @@ index 4ced7bf525..7c8087d0c9 100644
    };
  
    if (Core::System::GetInstance().IsWii() && !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
-@@ -1218,6 +1231,107 @@ void retro_set_input_state(retro_input_state_t cb)
+@@ -1218,6 +1231,98 @@ void retro_set_input_state(retro_input_state_t cb)
    Libretro::Input::input_cb = cb;
  }
  
@@ -11223,22 +11222,13 @@ index 4ced7bf525..7c8087d0c9 100644
 +{
 +namespace Input
 +{
-+// GameCube camera stick left/right swapped for this game (option, or the
-+// per-game list when Automatic). Only games where the C-stick turns the camera.
++// GameCube C-stick left/right swapped: only when the option says so. (It
++// used to swap automatically for The Wind Waker and Twilight Princess; that
++// confused players, so a saved "auto" now means normal too.)
 +static bool gc_camera_x_inverted()
 +{
-+  const std::string choice =
-+      Libretro::Options::GetCached<std::string>(Libretro::Options::sysconf::GC_CAMERA_X, "auto");
-+  if (choice == "inverted")
-+    return true;
-+  if (choice == "normal")
-+    return false;
-+  static const std::string_view games[] = {
-+      "GZL",  // The Legend of Zelda: The Wind Waker
-+      "GZ2",  // The Legend of Zelda: Twilight Princess (GameCube)
-+  };
-+  const std::string prefix = game_id_prefix();
-+  return std::find(std::begin(games), std::end(games), prefix) != std::end(games);
++  return Libretro::Options::GetCached<std::string>(Libretro::Options::sysconf::GC_CAMERA_X,
++                                                   "normal") == "inverted";
 +}
 +
 +void OnGameIdKnown()
@@ -11259,7 +11249,7 @@ index 4ced7bf525..7c8087d0c9 100644
  /// The device the Wiimote device option puts on a Wii port, or the frontend's
  /// choice when the option leaves it to each port.
  static unsigned wii_port_device(unsigned device, bool altGCPorts)
-@@ -1240,6 +1354,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
+@@ -1240,6 +1345,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
    const std::string choice =
        Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::DEFAULT_DEVICE);
  
@@ -11272,7 +11262,7 @@ index 4ced7bf525..7c8087d0c9 100644
    for (const auto& [name, id] : devices)
    {
      // With the alternative GC ports, GameCube controllers have ports 5-8 to themselves.
-@@ -1259,6 +1379,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
+@@ -1259,6 +1370,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
      return;
  
    Libretro::Input::frontend_types[port] = device;
@@ -11281,7 +11271,7 @@ index 4ced7bf525..7c8087d0c9 100644
    if (system.IsWii() && port < 4 && device != RETRO_DEVICE_NONE &&
        !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
      device = wii_port_device(device, altGCPorts);
-@@ -1479,6 +1601,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1479,6 +1592,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
  
    Core::System& system = Core::System::GetInstance();
  
@@ -11318,7 +11308,7 @@ index 4ced7bf525..7c8087d0c9 100644
    Config::SetBaseOrCurrent(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port),
      system.IsTriforce() ? SerialInterface::SIDEVICE_AM_BASEBOARD : SerialInterface::SIDEVICE_GC_CONTROLLER);
    si.ChangeDevice(Config::Get(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port)), port > 3 ? port - 4 : port);
-@@ -1517,16 +1669,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1517,16 +1660,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
    gcMainStick->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
    gcCStick->SetControlExpression(0, "`" + devAnalog + ":Y1-`");     // Up
    gcCStick->SetControlExpression(1, "`" + devAnalog + ":Y1+`");     // Down
@@ -11347,7 +11337,7 @@ index 4ced7bf525..7c8087d0c9 100644
    gcTriggers->SetControlExpression(2,
                                     "`" + devAnalog + ":Trigger0+`|L3");  // L-trigger Soft Press
    gcTriggers->SetControlExpression(3,
-@@ -1754,10 +1912,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1754,10 +1903,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
        }
        else
        {
@@ -11368,7 +11358,7 @@ index 4ced7bf525..7c8087d0c9 100644
        }
  
        if (dsu_enabled)
-@@ -1854,20 +2018,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1854,20 +2009,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
            if (wmAccelOff) wmAccelOff->SetControlExpression(i, "");
            if (wmGyroOff) wmGyroOff->SetControlExpression(i, "");
          }
@@ -11420,7 +11410,7 @@ index 4ced7bf525..7c8087d0c9 100644
  
      f.irModifier = true;
      f.swingModifier = true;
-@@ -1877,9 +2064,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1877,9 +2055,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
      f.irPassthrough = true;
      Libretro::Input::UpdateWiimoteMappings(f, port, device);
  
