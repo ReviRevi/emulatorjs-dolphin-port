@@ -392,3 +392,16 @@ From the page console:
     EJS_emulator.Module._dolphin_wasm_jit_exit_reset()    // start over
 
 Lines read `count  share  [slow path: ]instruction` or `callback: <name>`.
+
+## DOLPHIN_* switches reach the CPU thread (2026-12-17)
+
+Switches are set on the page's `globalThis` (e.g. from `jl-emu-globals`),
+but in dual core the emulated CPU, and with it the JIT and AOT compiler,
+runs in a worker with its own `globalThis`, so every switch read there
+silently kept its default. At game load (`retro_load_game`, on the page's
+thread, before the CPU thread starts) the core now copies every numeric
+`DOLPHIN_*` global into a table that `WebGLDebugFlag` reads first on any
+thread, and the JIT's own switches (`DOLPHIN_WASM_JIT`, `_DISABLE`,
+`_FPRCACHE`, `_FPR_DEFER`, `_INLINE_CHECKFPU`, `_INLINE_BROKEN`,
+`_GP_LAST`, `_KNOWN_NPC`, `_EXIT_COUNT`, `_PSQ_QUANT`, `_EXITCACHE`,
+`_RETCACHE`) now go through it. Changing a switch takes a game restart.

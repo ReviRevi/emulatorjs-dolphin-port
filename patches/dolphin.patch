@@ -95,16 +95,21 @@ index 66a074aa1b..b37cdcc966 100644
 +  target_compile_options(common PRIVATE "SHELL:-include arm_neon.h")
 +endif()
 diff --git a/Source/Core/Common/GL/GLUtil.cpp b/Source/Core/Common/GL/GLUtil.cpp
-index f447d55d3f..0eb4d27832 100644
+index f447d55d3f..08630638f9 100644
 --- a/Source/Core/Common/GL/GLUtil.cpp
 +++ b/Source/Core/Common/GL/GLUtil.cpp
-@@ -115,3 +115,345 @@ void EnablePrimitiveRestart(const GLContext* context)
+@@ -115,3 +115,399 @@ void EnablePrimitiveRestart(const GLContext* context)
    }
  }
  }  // namespace GLUtil
 +
 +#ifdef __EMSCRIPTEN__
 +#include <emscripten.h>
++#include <emscripten/threading.h>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
 +
 +EM_JS(int, dolphin_debug_flag, (const char* name, int def), {
 +  var n = UTF8ToString(name);
@@ -122,8 +127,57 @@ index f447d55d3f..0eb4d27832 100644
 +  }
 +  return v === undefined ? def : (v | 0);
 +});
++// Triage switches are set on the page's globalThis, but in dual core the
++// emulated CPU runs in a worker with a globalThis of its own, where they're
++// never seen. WebGLSnapshotFlags (at game load, on the page's thread, before
++// the CPU thread starts) copies every numeric DOLPHIN_* global into this
++// table, which every thread then reads first.
++EM_JS(int, dolphin_debug_flags_collect, (char* buf, int size), {
++  var s = "";
++  for (var k in globalThis)
++  {
++    if (!/^DOLPHIN_[A-Z0-9_]+$/.test(k))
++      continue;
++    var v = +globalThis[k];
++    if (v === v)
++      s += k + "=" + (v | 0) + ";";
++  }
++  if (s.length >= size)
++    return -1;
++  for (var i = 0; i < s.length; i++)
++    HEAPU8[buf + i] = s.charCodeAt(i);
++  HEAPU8[buf + s.length] = 0;
++  return s.length;
++});
++static std::map<std::string, int> s_flag_snapshot;
++static bool s_flag_snapshot_taken = false;
++void WebGLSnapshotFlags()
++{
++  if (!emscripten_is_main_runtime_thread())
++    return;
++  static char buf[16384];
++  if (dolphin_debug_flags_collect(buf, sizeof(buf)) < 0)
++    return;
++  s_flag_snapshot.clear();
++  for (const char* p = buf; *p;)
++  {
++    const char* eq = std::strchr(p, '=');
++    const char* end = std::strchr(p, ';');
++    if (!eq || !end || eq > end)
++      break;
++    s_flag_snapshot[std::string(p, eq)] = std::atoi(eq + 1);
++    p = end + 1;
++  }
++  s_flag_snapshot_taken = true;
++}
 +int WebGLDebugFlag(const char* name, int def)
 +{
++  if (s_flag_snapshot_taken)
++  {
++    const auto it = s_flag_snapshot.find(name);
++    if (it != s_flag_snapshot.end())
++      return it->second;
++  }
 +  return dolphin_debug_flag(name, def);
 +}
 +EM_JS(void, dolphin_trace_line, (const char* line), { console.log("[gltrace] " + UTF8ToString(line >>> 0)); });
@@ -445,10 +499,10 @@ index f447d55d3f..0eb4d27832 100644
 +}
 +#endif
 diff --git a/Source/Core/Common/GL/GLUtil.h b/Source/Core/Common/GL/GLUtil.h
-index a2225ecd6f..e0dcc55c96 100644
+index a2225ecd6f..8d2e891b85 100644
 --- a/Source/Core/Common/GL/GLUtil.h
 +++ b/Source/Core/Common/GL/GLUtil.h
-@@ -12,6 +12,50 @@ class GLContext;
+@@ -12,6 +12,52 @@ class GLContext;
  // Texture which we use to not disturb the other bindings.
  constexpr GLenum GL_MUTABLE_TEXTURE_INDEX = GL_TEXTURE10;
  
@@ -476,6 +530,8 @@ index a2225ecd6f..e0dcc55c96 100644
 +};
 +// Triage switch read once from globalThis[name] (a number), default `def`.
 +int WebGLDebugFlag(const char* name, int def);
++// Copies the page's DOLPHIN_* globals for every thread (call at game load).
++void WebGLSnapshotFlags();
 +// WebGL: WEBGL_clip_cull_distance is available (gl_ClipDistance may be written).
 +inline bool g_webgl_clip_distance = false;
 +// GPU trace: console lines for draws [DOLPHIN_GL_TRACE_FROM, +DOLPHIN_GL_TRACE_COUNT).
@@ -2389,7 +2445,7 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..7a6273c2ea
+index 0000000000..b4d805b11b
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 @@ -0,0 +1,5803 @@
@@ -5953,18 +6009,18 @@ index 0000000000..7a6273c2ea
 +void CachedInterpreter::CompileWasm(WasmEntryOperands& entry)
 +{
 +  using namespace WasmJit;
-+  const int mode = dolphin_wasm_jit_mode();
-+  s_disabled_groups = static_cast<u32>(dolphin_wasm_jit_disabled_groups());
-+  s_fpr_cache = dolphin_wasm_jit_fprcache() != 0;
-+  s_fpr_defer = dolphin_wasm_jit_fpr_defer() != 0;
-+  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
-+  s_inline_broken = dolphin_wasm_jit_inline_broken() != 0;
-+  s_gp_last = dolphin_wasm_jit_gp_last() != 0;
-+  s_known_npc = dolphin_wasm_jit_known_npc() != 0;
-+  s_exit_count = dolphin_wasm_jit_exit_count() != 0;
-+  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
-+  s_exit_cache_on = dolphin_wasm_jit_exitcache() != 0;
-+  s_ret_cache_on = s_exit_cache_on && dolphin_wasm_jit_retcache() != 0;
++  const int mode = WebGLDebugFlag("DOLPHIN_WASM_JIT", 2);
++  s_disabled_groups = static_cast<u32>(WebGLDebugFlag("DOLPHIN_WASM_JIT_DISABLE", 0));
++  s_fpr_cache = WebGLDebugFlag("DOLPHIN_WASM_JIT_FPRCACHE", 1) != 0;
++  s_fpr_defer = WebGLDebugFlag("DOLPHIN_WASM_JIT_FPR_DEFER", 1) != 0;
++  s_inline_checkfpu = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_CHECKFPU", 1) != 0;
++  s_inline_broken = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_BROKEN", 1) != 0;
++  s_gp_last = WebGLDebugFlag("DOLPHIN_WASM_JIT_GP_LAST", 1) != 0;
++  s_known_npc = WebGLDebugFlag("DOLPHIN_WASM_JIT_KNOWN_NPC", 1) != 0;
++  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
++  s_psq_quant = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_QUANT", 1) != 0;
++  s_exit_cache_on = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXITCACHE", 1) != 0;
++  s_ret_cache_on = s_exit_cache_on && WebGLDebugFlag("DOLPHIN_WASM_JIT_RETCACHE", 1) != 0;
 +  if (mode <= 0)
 +  {
 +    entry.calls = WASM_JIT_NEVER;
@@ -5999,7 +6055,7 @@ index 0000000000..7a6273c2ea
 +                                     std::vector<u8>& out, u32& used, u32& written)
 +{
 +  using namespace WasmJit;
-+  const int mode = dolphin_wasm_jit_mode();
++  const int mode = WebGLDebugFlag("DOLPHIN_WASM_JIT", 2);
 +  WasmEntryOperands* entryp = members[0];
 +  JitBlock* bp = entryp->block;
 +  const u8* p = reinterpret_cast<const u8*>(entryp) + sizeof(WasmEntryOperands);
@@ -7551,7 +7607,7 @@ index 0000000000..7a6273c2ea
 +void CachedInterpreter::AotPrepare()
 +{
 +  s_aot_requested = false;
-+  if (!s_aot_dol || dolphin_wasm_jit_mode() <= 0)
++  if (!s_aot_dol || WebGLDebugFlag("DOLPHIN_WASM_JIT", 2) <= 0)
 +    return;
 +  s_aot_main_budget = size_t(std::max(WebGLDebugFlag("DOLPHIN_AOT_BUDGET_MB", 512), 1)) << 20;
 +  s_aot_module_budget =
@@ -8193,7 +8249,7 @@ index 0000000000..7a6273c2ea
 +#ifdef __EMSCRIPTEN__
 +bool WasmJitBlocksEnabled()
 +{
-+  return dolphin_wasm_jit_mode() != 0 && WebGLDebugFlag("DOLPHIN_WASM_JIT_LONGBLOCKS", 1) != 0;
++  return WebGLDebugFlag("DOLPHIN_WASM_JIT", 2) != 0 && WebGLDebugFlag("DOLPHIN_WASM_JIT_LONGBLOCKS", 1) != 0;
 +}
 +#endif
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
@@ -8902,7 +8958,7 @@ index 4aa4f140d1..bbb9eaf72e 100644
  unsigned int GetRetroSampleRate();
  unsigned int GetActiveSampleRate();
 diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
-index 6cee24f86a..39a8f3ec97 100644
+index 6cee24f86a..80184ea904 100644
 --- a/Source/Core/DolphinLibretro/Boot.cpp
 +++ b/Source/Core/DolphinLibretro/Boot.cpp
 @@ -1,3 +1,5 @@
@@ -8921,7 +8977,19 @@ index 6cee24f86a..39a8f3ec97 100644
  #include "Core/System.h"
  #include "DolphinLibretro/Audio.h"
  #include "DolphinLibretro/Input.h"
-@@ -328,6 +333,22 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -210,6 +215,11 @@ static void SetRegionFreeFallback(const BootParameters& boot_params)
+ 
+ bool retro_load_game(const struct retro_game_info* game)
+ {
++#ifdef __EMSCRIPTEN__
++  // Before any thread reads a DOLPHIN_* switch (the CPU thread can't see
++  // the page's globals).
++  WebGLSnapshotFlags();
++#endif
+   Libretro::ResetDiskControlState();
+ 
+   const char* save_dir = NULL;
+@@ -328,6 +338,22 @@ bool retro_load_game(const struct retro_game_info* game)
      Config::SetBase(Config::MAIN_GBA_ROM_PATHS[Config::GBPLAYER_GBA_INDEX], std::string{});
    }
  
@@ -8944,7 +9012,7 @@ index 6cee24f86a..39a8f3ec97 100644
  #endif
  
    Discord::SetDiscordPresenceEnabled(false);
-@@ -388,7 +409,7 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -388,7 +414,7 @@ bool retro_load_game(const struct retro_game_info* game)
              core::CPU_CORE,
              static_cast<int>(PowerPC::DefaultCPUCore()))));
  
@@ -8953,7 +9021,7 @@ index 6cee24f86a..39a8f3ec97 100644
    Config::SetBase(Config::MAIN_FASTMEM, false);
    Config::SetBase(Config::MAIN_FASTMEM_ARENA, false);
  #else
-@@ -404,8 +425,19 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -404,8 +430,19 @@ bool retro_load_game(const struct retro_game_info* game)
                       Libretro::GetOption<bool>(audio::DSP_HLE, /*def=*/true));
  
    // dual core (true) or single core (false)
@@ -8973,7 +9041,7 @@ index 6cee24f86a..39a8f3ec97 100644
  
    // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
    Config::SetBase(Config::MAIN_SYNC_GPU,
-@@ -565,6 +597,10 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -565,6 +602,10 @@ bool retro_load_game(const struct retro_game_info* game)
                        gfx_enhancements::GFX_ENHANCE_OUTPUT_RESAMPLING,
                          static_cast<int>(OutputResamplingMode::Default))));
  
@@ -8984,7 +9052,7 @@ index 6cee24f86a..39a8f3ec97 100644
    Config::SetBase(Config::GFX_ENHANCE_FORCE_TRUE_COLOR,
                            Libretro::GetOption<bool>(gfx_enhancements::FORCE_TRUE_COLOR,
                                                      /*def=*/true));
-@@ -785,6 +821,18 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -785,6 +826,18 @@ bool retro_load_game(const struct retro_game_info* game)
  
    const bool disc_based_games_boot_to_wii_menu = Libretro::GetOption<bool>(Libretro::Options::core::DISC_BASED_GAMES_BOOT_TO_WII_MENU, false);
    std::unique_ptr<BootParameters> boot_params = BootParameters::GenerateFromFile(normalized_game_paths);
@@ -9003,7 +9071,7 @@ index 6cee24f86a..39a8f3ec97 100644
  
    if (disc_based_games_boot_to_wii_menu)
    {
-@@ -872,9 +920,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
+@@ -872,9 +925,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
    return retro_load_game(gc_slot);
  }
  
