@@ -5,7 +5,7 @@
 // some more); this reads them off screenshots once they're drawn and stable,
 // and compares them with the expected values. Exit code 1 if any differ.
 //
-//   node scripts/regress.mjs [--jobs 2] [--shard 0/4] [--only fpbench,sctest]
+//   node scripts/regress.mjs [--jobs 2] [--shard 1/4] [--only fpbench,sctest]
 //       [--aot 0,1] [--env DOLPHIN_X=0 ...] [--junit results.xml]
 //       [--shots dir] [--timeout 180] [--dist dist] [--dols dir] [--chrome path]
 //
@@ -20,7 +20,7 @@ import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const opt = { jobs: 1, shard: '0/1', only: '', aot: '0,1', env: [], junit: '', shots: '',
+const opt = { jobs: 1, shard: '1/1', only: '', aot: '0,1', env: [], junit: '', shots: '',
               timeout: 180, dist: path.join(repo, 'dist'), dols: '', chrome: '' };
 for (let i = 2; i < process.argv.length; i++) {
   const k = process.argv[i].replace(/^--/, ''), v = process.argv[++i];
@@ -37,9 +37,14 @@ const dolPath = (name) => {
 const env = Object.fromEntries(opt.env.map((e) => { const [k, v] = e.split('='); return [k, Number(v)]; }));
 for (const k of Object.keys(env)) if (!k.startsWith('DOLPHIN_')) { console.error(`--env ${k}: only DOLPHIN_* switches`); process.exit(2); }
 
-// Cases: (dol, aot) in a fixed order; a shard takes every n-th.
+// Cases: (dol, aot) in a fixed order; a shard takes every n-th. Shards are
+// counted from 1 (--shard 1/4 .. 4/4), as Jenkins names them.
 const only = opt.only ? new Set(opt.only.split(',')) : null;
-const [si, sn] = opt.shard.split('/').map(Number);
+const [sk, sn] = opt.shard.split('/').map(Number);
+if (!(Number.isInteger(sk) && Number.isInteger(sn) && sk >= 1 && sk <= sn)) {
+  console.error(`--shard ${opt.shard}: want k/n with 1 <= k <= n`); process.exit(2);
+}
+const si = sk - 1;
 let cases = [];
 for (const name of Object.keys(expected).sort())
   if (!only || only.has(name))

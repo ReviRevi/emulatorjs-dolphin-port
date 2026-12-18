@@ -124,8 +124,8 @@ pipeline {
           def jobs = params.JOBS.trim()
           def shards = [:]
           for (int i = 0; i < n; i++) {
-            def idx = i
-            shards["shard ${idx + 1}/${n}"] = {
+            def k = i + 1  // shards counted from 1: names, --shard and file names alike
+            shards["shard ${k}/${n}"] = {
               node('gc-test') {
                   // The pushed commit (fetched by branch, shallow; a newer push
                   // in between gets its own build).
@@ -139,14 +139,14 @@ pipeline {
                   def rc = sh(returnStatus: true, script: """
                     set -e
                     ln -sfn /opt/gc-test/node_modules scripts/node_modules
-                    node scripts/regress.mjs --shard ${idx}/${n} --jobs ${jobs} \
-                      --junit results-${idx}.xml --shots shots-${idx} ${env.REGRESS_ARGS}
+                    node scripts/regress.mjs --shard ${k}/${n} --jobs ${jobs} \
+                      --junit results-${k}.xml --shots shots-${k} ${env.REGRESS_ARGS}
                   """)
-                  junit(testResults: "results-${idx}.xml", allowEmptyResults: true)
-                  archiveArtifacts(artifacts: "shots-${idx}/**", allowEmptyArchive: true)
+                  junit(testResults: "results-${k}.xml", allowEmptyResults: true)
+                  archiveArtifacts(artifacts: "shots-${k}/**", allowEmptyArchive: true)
                   // Failed cases are in the JUnit results (the build turns UNSTABLE); a
                   // shard that couldn't report at all is marked too, the others go on.
-                  if (rc != 0 && !fileExists("results-${idx}.xml")) unstable("Shard ${idx + 1}/${n} didn't finish (exit ${rc}): see its log")
+                  if (rc != 0 && !fileExists("results-${k}.xml")) unstable("Shard ${k}/${n} didn't finish (exit ${rc}): see its log")
               }
             }
           }
