@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..51f50afe0e
+index 0000000000..e6f3f5e963
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,7245 @@
+@@ -0,0 +1,7263 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2843,6 +2843,8 @@ index 0000000000..51f50afe0e
 +}
 +// DOLPHIN_WASM_JIT_INLINE_RFI
 +static bool s_inline_rfi = true;
++// DOLPHIN_WASM_JIT_BAT_CROSS: accesses crossing a 4 KB page inside one BAT block inline
++static bool s_bat_cross = true;
 +// mtmsr with an exception to take: after the inline store, what
 +// Interpreter::mtmsr does next (MSRUpdated and CheckFPExceptions are no-ops
 +// under the inline path's guards): CheckExceptions, from pc/npc as written.
@@ -3754,8 +3756,8 @@ index 0000000000..51f50afe0e
 +
 +  // ---- memory ----
 +  // Resolves L_EA to a host address in L_HOST, or branches to `slow` (a label
-+  // `depth` levels out) when the fast path doesn't apply: page-crossing
-+  // access, page-table translation, anything that isn't plain RAM, the data
++  // `depth` levels out) when the fast path doesn't apply: an access crossing
++  // a 128 KB BAT block (see TranslateGeneric), page-table translation, anything that isn't plain RAM, the data
 +  // cache emulation, or a cache-inhibited store that isn't a full aligned word.
 +  // Mirrors MMU::ReadFromHardware / WriteToHardware for the RAM case.
 +  // `uncommon`, if given, is emitted first on the uncommon path (not plain
@@ -3797,12 +3799,23 @@ index 0000000000..51f50afe0e
 +
 +  void TranslateGeneric(u32 size, bool store, u32 depth)
 +  {
++    // An access running into the next block: the slow path. Only BAT-mapped
++    // and real-mode addresses get past this function (page-table translation
++    // takes the slow path), and a BAT maps whole BAT_PAGE_SIZE (128 KB) blocks
++    // contiguously, so crossing a 4 KB page inside one is the same bytes the
++    // Interpreter reads (MMU::ReadFromHardware splits a page-crossing access
++    // and translates each part: here to adjacent addresses). Every region's
++    // bounds (RAM, MEM2, the locked L1) are 128 KB-aligned, so the start's
++    // region is the end's too. (Paired psq_l/psq_st to MEM2 in arrays of
++    // vectors crossed 4 KB pages often: Fortune Street.)
++    // DOLPHIN_WASM_JIT_BAT_CROSS=0: any 4 KB page crossing is slow, as before.
 +    if (size > 1)
 +    {
++      const u32 block = s_bat_cross ? PowerPC::BAT_PAGE_SIZE : 0x1000;
 +      c.LocalGet(L_EA);
-+      c.I32ConstU(0xfff);
++      c.I32ConstU(block - 1);
 +      c.I32And();
-+      c.I32ConstU(0x1000 - size);
++      c.I32ConstU(block - size);
 +      c.I32GtU();
 +      c.BrIf(depth);
 +    }
@@ -3887,10 +3900,14 @@ index 0000000000..51f50afe0e
 +      }
 +      else
 +      {
++        // L_WI is BAT_WI_BIT (4) or 0, so not `L_WI & (phys & 3)` (always 0):
++        // both nonzero. (Unaligned cache-inhibited word stores used to be
++        // done inline; MMU::WriteToHardware duplicates the data and raises a
++        // PI interrupt for them.)
 +        c.LocalGet(L_PHYS);
 +        c.I32Const(3);
 +        c.I32And();
-+        c.I32And();
++        c.I32Mul();
 +        c.BrIf(depth);
 +      }
 +    }
@@ -6392,7 +6409,7 @@ index 0000000000..51f50afe0e
 +    c.I32And();
 +    c.BrIf(0);
 +    const u32 loaded0 = e.loaded, dirty0 = e.dirty;
-+    e.Translate(4 * n, store, 0);  // whole range inside one page
++    e.Translate(4 * n, store, 0);  // whole range inside one BAT block (see TranslateGeneric)
 +    for (u32 i = 0; i < n; i++)
 +    {
 +      if (store)
@@ -7277,6 +7294,7 @@ index 0000000000..51f50afe0e
 +  s_gp_update = WebGLDebugFlag("DOLPHIN_WASM_JIT_GP_UPDATE", 1) != 0;
 +  s_single_denormal = WebGLDebugFlag("DOLPHIN_WASM_JIT_SINGLE_DENORMAL", 1) != 0;
 +  s_inline_rfi = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_RFI", 1) != 0;
++  s_bat_cross = WebGLDebugFlag("DOLPHIN_WASM_JIT_BAT_CROSS", 1) != 0;
 +  s_inline_dec = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_DEC", 1) != 0;
 +  s_mtmsr_exc = WebGLDebugFlag("DOLPHIN_WASM_JIT_MTMSR_EXC", 1) != 0;
 +  s_inline_fpscr = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_FPSCR", 1) != 0;

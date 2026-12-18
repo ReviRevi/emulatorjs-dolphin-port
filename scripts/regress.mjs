@@ -8,6 +8,7 @@
 //   node scripts/regress.mjs [--jobs 2] [--shard 1/4] [--only fpbench,sctest]
 //       [--aot 0,1] [--env DOLPHIN_X=0 ...] [--junit results.xml]
 //       [--shots dir] [--timeout 180] [--dist dist] [--dols dir] [--chrome path]
+//       [--report 1]  (with --env DOLPHIN_WASM_JIT_EXIT_COUNT=1: the exit report after each case)
 //
 // Serves dist/ (the page and the core) and the DOLs itself, with the
 // cross-origin isolation headers threaded cores need. Needs the npm packages
@@ -21,7 +22,7 @@ import { PNG } from 'pngjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const opt = { jobs: 1, shard: '1/1', only: '', aot: '0,1', env: [], junit: '', shots: '',
-              timeout: 180, dist: path.join(repo, 'dist'), dols: '', chrome: '' };
+              timeout: 180, report: '', dist: path.join(repo, 'dist'), dols: '', chrome: '' };
 for (let i = 2; i < process.argv.length; i++) {
   const k = process.argv[i].replace(/^--/, ''), v = process.argv[++i];
   if (!(k in opt) || v === undefined) { console.error(`unknown or incomplete option: --${k}`); process.exit(2); }
@@ -75,9 +76,13 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 // --- reading rows: 16 boxes per row, bit b at x = (8 + 26b + 10) * 1.5 ---
-function readRows(png, rows) {
+// Row r's squares are 24 lines from r; read the middle one. GameCube DOLs fill
+// the 4:3 canvas (1.5x); Wii DOLs ("wii": true in expected.json) boot with the
+// Wii's default widescreen setting, so the 640x480 frame is shown at 16:9:
+// 960x540, letterboxed from y = 90.
+function readRows(png, rows, wii) {
   return rows.map((row) => {
-    const y = Math.floor(190 + (row + 12 - 120) * 1.5);
+    const y = Math.floor(wii ? 90 + (row + 12) * 1.125 : 190 + (row + 12 - 120) * 1.5);
     let v = 0;
     for (let b = 0; b < 16; b++) {
       const x = Math.floor((8 + b * 26 + 10) * 1.5), i = (y * png.width + x) * 4;
@@ -109,13 +114,14 @@ async function run(c) {
   const want = [exp.rows, ...Object.values(exp.extra || {})].join(' ');
   const t0 = Date.now();
   const problems = [], tail = [];
-  let got = '', prev = '', shot = null, why = '', ctx = null;
+  let got = '', prev = '', shot = null, why = '', ctx = null, report = '';
   try {
     ctx = await (await getBrowser()).newContext({ viewport: { width: 1000, height: 760 } });
     const page = await ctx.newPage();
     page.setDefaultTimeout(30000);
     page.on('console', (m) => {
       const t = m.text().slice(0, 300);
+      if (m.text().includes('[jit exits]')) report = m.text();
       if (t.trim()) { tail.push(t); if (tail.length > 40) tail.shift(); }
       if (/RuntimeError|Aborted|unreachable/i.test(t)) problems.push(t);
     });
@@ -132,9 +138,13 @@ async function run(c) {
     while (Date.now() - t0 < opt.timeout * 1000) {
       await page.waitForTimeout(3000);
       shot = await page.screenshot({ timeout: 30000 });
-      got = readRows(PNG.sync.read(shot), rows);
+      got = readRows(PNG.sync.read(shot), rows, !!exp.wii);
       if (got.slice(0, 9) !== '0000 0000' && got !== zero && got === prev) break;
       prev = got;
+    }
+    if (opt.report) {
+      await page.evaluate(() => EJS_emulator.Module._dolphin_wasm_jit_exit_report());
+      for (let k = 0; k < 20 && !report; k++) await page.waitForTimeout(250);
     }
     why = /^[0 ]+$/.test(got) ? `nothing drawn in ${opt.timeout}s` :
           got !== prev ? `no stable result in ${opt.timeout}s (last read ${got})` : `got ${got}, want ${want}`;
@@ -152,6 +162,7 @@ async function run(c) {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${c.name} aot=${c.aot}: ${got}${ok ? '' : `  (${why})`}  ${secs.toFixed(0)}s`);
   for (const p of problems.slice(0, 5)) console.log(`       ${p}`);
   if (!ok) for (const t of tail) console.log(`       | ${t}`);
+  if (opt.report) console.log(report || '(no exit report)');
   return { ...c, ok, secs, why, problems, tail: ok ? [] : tail };
 }
 
