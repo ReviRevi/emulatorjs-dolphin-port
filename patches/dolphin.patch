@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..fe37e14853
+index 0000000000..5f6cff4cb1
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6325 @@
+@@ -0,0 +1,6515 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2794,6 +2794,30 @@ index 0000000000..fe37e14853
 +    }
 +  }
 +  return value;
++}
++
++// The Interpreter's whole single-precision formula for one half of a
++// paired-single op (NI_add/sub/mul/div, NI_madd/msub: value, FPSCR exception
++// bits, FI/FR), for the cases the inline code leaves out (signalling NaNs,
++// invalid operations, divide by zero). Paired-single ops always write their
++// result, so the rest of the instruction stays inline. (x, y) = (b, -) for
++// add/sub/div, (c, -) for mul, (c, b) for the multiply-adds.
++static PowerPC::PowerPCState* s_helper_ppc;
++enum class NIOp { Add, Sub, Mul, Div, Madd, Msub };
++template <NIOp op>
++static double WasmJitNISingle(double a, double x, double y)
++{
++  PowerPC::PowerPCState& s = *s_helper_ppc;
++  switch (op)
++  {
++  case NIOp::Add: return NI_add(s, a, x).value;
++  case NIOp::Sub: return NI_sub(s, a, x).value;
++  case NIOp::Div: return NI_div(s, a, x).value;
++  case NIOp::Mul: return NI_mul(s, a, Force25Bit(x)).value;
++  case NIOp::Madd: return NI_madd<true>(s, a, x, y).value;
++  case NIOp::Msub: return NI_msub<true>(s, a, x, y).value;
++  }
++  return 0.0;
 +}
 +
 +class Emitter
@@ -3982,6 +4006,7 @@ index 0000000000..fe37e14853
 +static bool s_inf_rules = true;   // DOLPHIN_WASM_JIT_INF_RULES
 +static bool s_psq_dyn = true;     // DOLPHIN_WASM_JIT_PSQ_DYNAMIC
 +static bool s_plain_sprs = true;  // DOLPHIN_WASM_JIT_PLAIN_SPRS
++static bool s_inline_mtmsr = true;  // DOLPHIN_WASM_JIT_INLINE_MTMSR
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -4014,6 +4039,44 @@ index 0000000000..fe37e14853
 +  s_exit_names[s_exit_n] = name;
 +  s_exit_full[s_exit_n] = full;
 +  return &s_exit_hits[s_exit_n++];
++}
++// Exit names for mfspr/mtspr with the SPR: "mtspr 923 (DMAL)" (interned:
++// the counters compare names by pointer).
++const char* SprExitName(bool mt, u32 index)
++{
++  static std::map<u32, std::string> names;
++  const u32 key = (mt ? 0x10000 : 0) | index;
++  auto it = names.find(key);
++  if (it != names.end())
++    return it->second.c_str();
++  const char* n = "";
++  switch (index)
++  {
++  case SPR_DEC: n = " (DEC)"; break;
++  case SPR_SDR: n = " (SDR)"; break;
++  case SPR_TL: n = " (TL)"; break;
++  case SPR_TU: n = " (TU)"; break;
++  case SPR_TL_W: n = " (TL_W)"; break;
++  case SPR_TU_W: n = " (TU_W)"; break;
++  case SPR_PVR: n = " (PVR)"; break;
++  case SPR_HID0: n = " (HID0)"; break;
++  case SPR_HID1: n = " (HID1)"; break;
++  case SPR_HID2: n = " (HID2)"; break;
++  case SPR_HID4: n = " (HID4)"; break;
++  case SPR_IABR: n = " (IABR)"; break;
++  case SPR_WPAR: n = " (WPAR)"; break;
++  case SPR_DMAU: n = " (DMAU)"; break;
++  case SPR_DMAL: n = " (DMAL)"; break;
++  case SPR_L2CR: n = " (L2CR)"; break;
++  case SPR_MMCR0: n = " (MMCR0)"; break;
++  case SPR_MMCR1: n = " (MMCR1)"; break;
++  default:
++    if (index >= SPR_UPMC1 && index <= SPR_UPMC1 + 5) n = " (UPMC)";
++    else if (index >= 528 && index < 544) n = " (BAT)";
++    break;
++  }
++  return names.emplace(key, fmt::format("{} {}{}", mt ? "mtspr" : "mfspr", index, n))
++      .first->second.c_str();
 +}
 +}  // namespace
 +// DOLPHIN_WASM_JIT_PSQ_QUANT=0: psq_l/psq_st with integer GQR types go to the Interpreter.
@@ -4209,7 +4272,7 @@ index 0000000000..fe37e14853
 +    }
 +    c.End();
 +  };
-+  auto single_raw = [&](Op op, u32 fa, u32 ha, u32 fb, u32 hb, u32 fc, u32 hc, u32 dst) {
++  auto single_raw_body = [&](Op op, u32 fa, u32 ha, u32 fb, u32 hb, u32 fc, u32 hc, u32 dst) {
 +    switch (op)
 +    {
 +    case Op::Add:
@@ -4360,6 +4423,49 @@ index 0000000000..fe37e14853
 +    c.Br(2);  // no NaN operand: an invalid operation, Interpreter
 +    c.End();  // $picked
 +    c.End();  // if NaN
++  };
++  // `exc` (paired singles: they always write their result): the cases left
++  // out above call the Interpreter's formula for this half (WasmJitNISingle)
++  // instead of handing the whole instruction to the Interpreter.
++  auto single_raw = [&](Op op, u32 fa, u32 ha, u32 fb, u32 hb, u32 fc, u32 hc, u32 dst,
++                        bool exc) {
++    exc = exc && s_exact_helpers;
++    if (exc)
++    {
++      c.Block();  // $ok
++      c.Block();  // $exc
++    }
++    single_raw_body(op, fa, ha, fb, hb, fc, hc, dst);
++    if (!exc)
++      return;
++    c.Br(1);  // $ok
++    c.End();  // $exc
++    e.PushPS(fa, ha);
++    if (op == Op::Mul)
++    {
++      e.PushPS(fc, hc);
++      c.F64Const(0.0);
++    }
++    else if (op == Op::Madd || op == Op::Msub)
++    {
++      e.PushPS(fc, hc);
++      e.PushPS(fb, hb);
++    }
++    else
++    {
++      e.PushPS(fb, hb);
++      c.F64Const(0.0);
++    }
++    const void* helper = op == Op::Add  ? (const void*)&WasmJitNISingle<NIOp::Add> :
++                         op == Op::Sub  ? (const void*)&WasmJitNISingle<NIOp::Sub> :
++                         op == Op::Mul  ? (const void*)&WasmJitNISingle<NIOp::Mul> :
++                         op == Op::Div  ? (const void*)&WasmJitNISingle<NIOp::Div> :
++                         op == Op::Madd ? (const void*)&WasmJitNISingle<NIOp::Madd> :
++                                          (const void*)&WasmJitNISingle<NIOp::Msub>;
++    c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(helper)));
++    c.CallIndirect(WasmJit::TYPE_F_FFF);
++    c.LocalSet(dst);
++    c.End();  // $ok
 +  };
 +  // dst = ForceSingle(src), negated for the nmadd/nmsub forms (src isn't NaN)
 +  // (the negated forms leave a NaN as it is, like the Interpreter)
@@ -4989,7 +5095,7 @@ index 0000000000..fe37e14853
 +    }
 +    return with_fallback(
 +        [&] {
-+          single_raw(op, fa, 0, fb, 0, fc, 0, L_F0);
++          single_raw(op, fa, 0, fb, 0, fc, 0, L_F0, false);
 +          to_single(L_F0, L_F2, neg);
 +          // fmulsx: FI = FR = 0; fmaddsx: FI = (product != result), FR = 0
 +          // (Interpreter_FloatingPoint.cpp; the other forms leave them).
@@ -5210,8 +5316,8 @@ index 0000000000..fe37e14853
 +      return false;
 +    return with_fallback(
 +        [&] {
-+          single_raw(op, fa, 0, fb, 0, fc, c_half0, L_F0);
-+          single_raw(op, fa, 1, fb, 1, fc, c_half1, L_F1);
++          single_raw(op, fa, 0, fb, 0, fc, c_half0, L_F0, true);
++          single_raw(op, fa, 1, fb, 1, fc, c_half1, L_F1, true);
 +          to_single(L_F0, L_F2, neg);
 +          to_single(L_F1, L_F3, neg);
 +          e.StorePSFromLocal(fd, 0, L_F2);
@@ -5237,7 +5343,7 @@ index 0000000000..fe37e14853
 +    const bool sum0 = inst.SUBOP5 == 10;
 +    return with_fallback(
 +        [&] {
-+          single_raw(Op::Add, fa, 0, fb, 1, 0, 0, L_F0);
++          single_raw(Op::Add, fa, 0, fb, 1, 0, 0, L_F0, true);
 +          e.PushPS(fc, sum0 ? 1 : 0);
 +          c.LocalSet(L_F1);
 +          if (!s_nan_inline)
@@ -6058,6 +6164,79 @@ index 0000000000..fe37e14853
 +    e.dirty |= 1u << rd;
 +    return true;
 +  }
++  case 146:  // mtmsr
++  {
++    // Interpreter::mtmsr: msr = rS; MSRUpdated(); CheckFPExceptions();
++    // CheckExceptions(); the block ends (the analyzer ends it here). Inline
++    // when all of those are no-ops beyond the store: supervisor mode, IR/DR
++    // unchanged (feature flags, membase), no page table update due, no
++    // enabled FP exception (FEX with FE0/FE1), and no exception that
++    // CheckExceptions would take (any non-external one; external ones only
++    // when EE is set). Otherwise the Interpreter.
++    if (!s_inline_mtmsr)
++      return false;
++    const u32 off_exceptions = static_cast<u32>(offsetof(PowerPC::PowerPCState, Exceptions));
++    const u32 off_pt = static_cast<u32>(offsetof(PowerPC::PowerPCState, pagetable_update_pending));
++    const u32 external = EXCEPTION_EXTERNAL_INT | EXCEPTION_PERFORMANCE_MONITOR | EXCEPTION_DECREMENTER;
++    c.Block();
++    c.Block();
++    e.Use(rd);
++    c.I32ConstU(e.m.ppc);
++    c.I32Load(e.m.msr);
++    c.LocalTee(L_T);
++    c.I32Const(1 << 14);  // MSR.PR: privileged
++    c.I32And();
++    c.BrIf(0);
++    e.PushGPR(rd);
++    c.LocalTee(L_V);
++    c.LocalGet(L_T);
++    c.I32Xor();
++    c.I32Const(0x30);  // IR, DR
++    c.I32And();
++    c.BrIf(0);
++    c.LocalGet(L_V);
++    c.I32Const((1 << 11) | (1 << 8));  // FE0, FE1
++    c.I32And();
++    c.I32Const(0);
++    c.I32Ne();
++    c.I32ConstU(e.m.ppc);
++    c.I32Load(e.m.fpscr);
++    c.I32Const(30);  // FEX
++    c.I32ShrU();
++    c.I32Const(1);
++    c.I32And();
++    c.I32And();
++    c.BrIf(0);
++    c.LocalGet(L_V);
++    c.I32Const(0x10);  // DR, with a page table update pending
++    c.I32And();
++    c.I32Const(0);
++    c.I32Ne();
++    c.I32ConstU(e.m.ppc);
++    c.I32Load8U(off_pt);
++    c.I32And();
++    c.BrIf(0);
++    c.I32ConstU(e.m.ppc);
++    c.I32Load(off_exceptions);
++    c.I32Const(-1);
++    c.I32ConstU(~external);
++    c.LocalGet(L_V);
++    c.I32Const(1 << 15);  // EE
++    c.I32And();
++    c.Select();
++    c.I32And();
++    c.BrIf(0);
++    c.I32ConstU(e.m.ppc);
++    c.LocalGet(L_V);
++    c.I32Store(e.m.msr);
++    c.Br(1);
++    c.End();
++    if (!e.FlushFor(inst))
++      e.Flush(true);
++    fallback();
++    c.End();
++    return true;
++  }
 +  case 339:  // mfspr
 +  case 467:  // mtspr
 +  {
@@ -6516,6 +6695,7 @@ index 0000000000..fe37e14853
 +  s_inf_rules = WebGLDebugFlag("DOLPHIN_WASM_JIT_INF_RULES", 1) != 0;
 +  s_psq_dyn = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_DYNAMIC", 1) != 0;
 +  s_plain_sprs = WebGLDebugFlag("DOLPHIN_WASM_JIT_PLAIN_SPRS", 1) != 0;
++  s_inline_mtmsr = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_MTMSR", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
@@ -6566,6 +6746,7 @@ index 0000000000..fe37e14853
 +  u32 fn_top_extra = 0;
 +
 +  const u32 ppc = static_cast<u32>(reinterpret_cast<uintptr_t>(&m_ppc_state));
++  s_helper_ppc = &m_ppc_state;
 +  const u32 off_pc = offsetof(PowerPC::PowerPCState, pc);
 +  const u32 off_npc = offsetof(PowerPC::PowerPCState, npc);
 +
@@ -7345,7 +7526,16 @@ index 0000000000..fe37e14853
 +      // WebAssembly C ABI, and the operands hold a copy we can point at.
 +      bool whole_fallback = false;
 +      const auto call_interpreter = [&] {
-+        count_exit(PPCTables::GetInstructionName(op.inst, op.current_pc), whole_fallback);
++        if (op.inst.OPCD == 31 && (op.inst.SUBOP10 == 339 || op.inst.SUBOP10 == 467))
++        {
++          const u32 spr = op.inst.SPR;
++          count_exit(SprExitName(op.inst.SUBOP10 == 467, ((spr & 0x1F) << 5) + ((spr >> 5) & 0x1F)),
++                     whole_fallback);
++        }
++        else
++        {
++          count_exit(PPCTables::GetInstructionName(op.inst, op.current_pc), whole_fallback);
++        }
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.interpreter)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.inst)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(op.func)));

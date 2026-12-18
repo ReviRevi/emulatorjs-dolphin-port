@@ -488,3 +488,18 @@ Three exact changes, driven by the exit reports (WW `ps_madds0` 19%, `mtspr`/`mf
 Switches (default on): `DOLPHIN_WASM_JIT_EXACT_HELPERS`, `DOLPHIN_WASM_JIT_PLAIN_SPRS`.
 
 Test: `test-content/maddtest` — multiply-adds/multiplies (ps and scalar, 11 ops) on full-precision, subnormal and near-tie doubles, both halves and FPSCR (FPRF masked), plus SRR0/SRR1/DAR/DSISR round trips. Interpreter = JIT = AOT, helpers on and off: `3f4e 9c19`. In it, `mtspr`/`mfspr` exits go 10.4M → 0 each and the multiply-add slow paths disappear. All earlier regression checksums and nantest (aggregate and per-op) unchanged.
+
+## Inline mtmsr; paired-single exception cases through the Interpreter's formula
+
+From the exit reports: `mtmsr` is 11–35% of exits in every game (OSDisableInterrupts / OSRestoreInterrupts), and MSB has identical `ps_mul` / `ps_div` slow-path counts (a divide by zero followed by infinity × 0).
+
+- **mtmsr inline.** `Interpreter::mtmsr` is: msr = rS; `MSRUpdated()`; `CheckFPExceptions()`; `CheckExceptions()`; the block ends (the analyzer already ends it there). The compiled code stores MSR directly when every one of those is a no-op beyond the store: supervisor mode, IR/DR unchanged (so feature flags and membase are unchanged), no page-table update due under DR, no enabled FP exception (FEX with FE0/FE1), and no exception that `CheckExceptions` would take (any non-external one; an external one only when the new EE is set). Anything else: the Interpreter, as before.
+- **Paired-single exception cases.** The cases the inline paired-single arithmetic leaves out — a signalling NaN operand, an invalid operation (∞−∞, 0×∞, 0/0, ∞/∞), divide by zero — now call `WasmJitNISingle<op>`, which runs the Interpreter's own `NI_add/sub/mul/div/madd/msub` for that half against the real `PowerPCState` (exception bits, FX/VX/FEX, FI/FR, result), instead of handing the whole instruction to the Interpreter. Paired-single ops always write their result (unlike the scalar forms with VE set), and the FPSCR updates (OR-ing exception bits, clearing FI/FR) don't depend on the order of the two halves, so the result and FPSCR are the same. Scalar ops are unchanged. As elsewhere in compiled code, FPRF isn't computed on this path (the fallback used to compute it).
+
+Switches (default on): `DOLPHIN_WASM_JIT_INLINE_MTMSR`; the exception helpers are under `DOLPHIN_WASM_JIT_EXACT_HELPERS`.
+
+Test: `test-content/exctest` — 14 paired-single ops on special operands (±0, ±∞, quiet and signalling NaNs, 2^127, 2^-126), FPSCR cleared before each op, both halves and FPSCR recorded (FPRF masked), plus mtmsr round trips toggling FE0/FE1/RI. Interpreter = JIT = AOT, switches on and off: `5546 3945`. In it, `mtmsr` exits (6.9M) and the paired-single slow paths go to 0. All earlier checksums (incl. maddtest, nantest aggregate and per-op) unchanged.
+
+Also in this commit: the exit report names `mfspr`/`mtspr` exits with the register, e.g. `mtspr 923 (DMAL)`, so the remaining side-effect SPR writes can be told apart.
+
+Measured cost of the exact helpers in generated code size (AOT modules, helpers off → on): fpbench 446,035 → 454,211 bytes (+1.8%), psqtest +0.3%, transbench unchanged.
