@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..35785fe95a
+index 0000000000..7a6273c2ea
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5710 @@
+@@ -0,0 +1,5803 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3759,6 +3759,40 @@ index 0000000000..35785fe95a
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_known_npc = true;
++
++// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
++// when off): counts at run time every time compiled code hands an
++// instruction to the Interpreter (a whole instruction that isn't inlined,
++// or the slow path of one that is: a load/store that isn't plain RAM, a
++// float result that's NaN, ...) and every callback it calls. Each of those
++// writes back and reloads the cached registers. Print from the page:
++// Module._dolphin_wasm_jit_exit_report(); start over: ..._exit_reset().
++EM_JS(int, dolphin_wasm_jit_exit_count, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_EXIT_COUNT;
++  return v === undefined ? 0 : (+v ? 1 : 0);
++});
++static bool s_exit_count = false;
++namespace
++{
++constexpr int EXIT_SLOTS = 1024;
++u32 s_exit_hits[EXIT_SLOTS];
++const char* s_exit_names[EXIT_SLOTS];
++bool s_exit_full[EXIT_SLOTS];
++int s_exit_n = 0;
++// The counter for (name, whole instruction or slow path); names are static
++// strings (the instruction tables, literals), so pointers compare.
++u32* ExitCounter(const char* name, bool full)
++{
++  for (int i = 0; i < s_exit_n; i++)
++    if (s_exit_names[i] == name && s_exit_full[i] == full)
++      return &s_exit_hits[i];
++  if (s_exit_n == EXIT_SLOTS)
++    return &s_exit_hits[EXIT_SLOTS - 1];
++  s_exit_names[s_exit_n] = name;
++  s_exit_full[s_exit_n] = full;
++  return &s_exit_hits[s_exit_n++];
++}
++}  // namespace
 +// DOLPHIN_WASM_JIT_PSQ_QUANT=0: psq_l/psq_st with integer GQR types go to the Interpreter.
 +EM_JS(int, dolphin_wasm_jit_psq_quant, (), {
 +  var v = globalThis.DOLPHIN_WASM_JIT_PSQ_QUANT;
@@ -5927,6 +5961,7 @@ index 0000000000..35785fe95a
 +  s_inline_broken = dolphin_wasm_jit_inline_broken() != 0;
 +  s_gp_last = dolphin_wasm_jit_gp_last() != 0;
 +  s_known_npc = dolphin_wasm_jit_known_npc() != 0;
++  s_exit_count = dolphin_wasm_jit_exit_count() != 0;
 +  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
 +  s_exit_cache_on = dolphin_wasm_jit_exitcache() != 0;
 +  s_ret_cache_on = s_exit_cache_on && dolphin_wasm_jit_retcache() != 0;
@@ -6040,7 +6075,32 @@ index 0000000000..35785fe95a
 +  emitter.pinned_written = pinned_written;
 +  emitter.fpinned = fn ? Emitter::FHalves(s_aot_fpin) : 0;
 +  emitter.fpinned_written = Emitter::FHalves(s_aot_fpin_written) & emitter.fpinned;
++  // DOLPHIN_WASM_JIT_EXIT_COUNT: ++counter at run time
++  auto count_exit = [&](const char* name, bool full) {
++    if (!s_exit_count || !name)
++      return;
++    const u32 a = static_cast<u32>(reinterpret_cast<uintptr_t>(ExitCounter(name, full)));
++    c.I32ConstU(a);
++    c.I32ConstU(a);
++    c.I32Load();
++    c.I32Const(1);
++    c.I32Add();
++    c.I32Store();
++  };
++  auto callback_name = [](AnyCallback cb) -> const char* {
++    if (cb == AnyCallbackCast(CheckIdle)) return "callback: CheckIdle";
++    if (cb == AnyCallbackCast(HLEFunction)) return "callback: HLEFunction";
++    if (cb == AnyCallbackCast(CheckFPU)) return "callback: CheckFPU";
++    if (cb == AnyCallbackCast(CheckBreakpoint)) return "callback: CheckBreakpoint";
++    if (cb == AnyCallbackCast(WriteBrokenBlockNPC)) return "callback: WriteBrokenBlockNPC";
++    if (cb == AnyCallbackCast(EndBlock<true>)) return "callback: EndBlock (perfmon)";
++    if (cb == AnyCallbackCast(InterpretAndCheckExceptions<false>) ||
++        cb == AnyCallbackCast(InterpretAndCheckExceptions<true>))
++      return "callback: InterpretAndCheckExceptions";
++    return "callback: other";
++  };
 +  auto call_callback = [&](AnyCallback cb, const u8* payload) {
++    count_exit(callback_name(cb), true);
 +    // if (cb(ppc_state, payload) == 0) return;
 +    emitter.Flush();
 +    c.I32ConstU(ppc);
@@ -6714,7 +6774,9 @@ index 0000000000..35785fe95a
 +      }
 +      // func(interpreter, inst): the instruction is passed by pointer in the
 +      // WebAssembly C ABI, and the operands hold a copy we can point at.
++      bool whole_fallback = false;
 +      const auto call_interpreter = [&] {
++        count_exit(PPCTables::GetInstructionName(op.inst, op.current_pc), whole_fallback);
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.interpreter)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.inst)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(op.func)));
@@ -6730,6 +6792,7 @@ index 0000000000..35785fe95a
 +                                     call_interpreter)))
 +      {
 +        emitter.Flush();
++        whole_fallback = true;
 +        call_interpreter();
 +        emitter.Invalidate();
 +        if (!s_wasm_dry)
@@ -7521,6 +7584,36 @@ index 0000000000..35785fe95a
 +    s_aot_ready_since = now;
 +  static const int delay = std::max(WebGLDebugFlag("DOLPHIN_AOT_DELAY_MS", 3000), 0);
 +  return now - s_aot_ready_since >= delay;
++}
++
++// DOLPHIN_WASM_JIT_EXIT_COUNT's counts, most first, to the console.
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_wasm_jit_exit_report()
++{
++  std::vector<int> order(s_exit_n);
++  for (int i = 0; i < s_exit_n; i++)
++    order[i] = i;
++  std::sort(order.begin(), order.end(),
++            [](int a, int b) { return s_exit_hits[a] > s_exit_hits[b]; });
++  u64 total = 0;
++  for (int i = 0; i < s_exit_n; i++)
++    total += s_exit_hits[i];
++  std::string out = fmt::format("[jit exits] {} in all ({} kinds){}\n", total, s_exit_n,
++                                s_exit_count ? "" : " -- counting is off: DOLPHIN_WASM_JIT_EXIT_COUNT=1");
++  for (int k = 0; k < s_exit_n && k < 80; k++)
++  {
++    const int i = order[k];
++    if (!s_exit_hits[i])
++      break;
++    out += fmt::format("{:>12}  {:5.1f}%  {}{}\n", s_exit_hits[i],
++                       total ? 100.0 * s_exit_hits[i] / total : 0.0,
++                       s_exit_full[i] ? "" : "slow path: ", s_exit_names[i]);
++  }
++  EM_ASM({ console.log(UTF8ToString($0)); }, out.c_str());
++}
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_wasm_jit_exit_reset()
++{
++  for (int i = 0; i < EXIT_SLOTS; i++)
++    s_exit_hits[i] = 0;
 +}
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE u32 dolphin_aot_counter(int i)

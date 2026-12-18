@@ -375,3 +375,20 @@ Three bit-exact changes to the generated code, each with its own switch:
 Looked at and left alone: the float code (every check in it is for
 accuracy: 25-bit multiplier rounding, NaN hand-off, FPSCR.NI), and the
 slow paths' register write-backs (cold code).
+
+## Counting exits to the Interpreter (2026-12-17)
+
+`DOLPHIN_WASM_JIT_EXIT_COUNT=1` (read when the JIT starts; when off, no
+code is emitted for it) counts at run time every time compiled code hands
+work to the Interpreter: a whole instruction that isn't inlined, the slow
+path of an inlined one (a load/store that isn't plain RAM, a NaN float
+result, an unexpected quantization type, ...), and every callback. Each of
+these writes back and reloads the cached registers, which with pinned
+registers is expensive (the cut-off-block callback alone was worth ~10%).
+
+From the page console:
+
+    EJS_emulator.Module._dolphin_wasm_jit_exit_report()   // top 80, most first
+    EJS_emulator.Module._dolphin_wasm_jit_exit_reset()    // start over
+
+Lines read `count  share  [slow path: ]instruction` or `callback: <name>`.
