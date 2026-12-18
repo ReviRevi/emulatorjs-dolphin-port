@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..b4d805b11b
+index 0000000000..6d8421173f
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5803 @@
+@@ -0,0 +1,6098 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2712,6 +2712,50 @@ index 0000000000..b4d805b11b
 +  u32 l1_size;
 +};
 +
++// DOLPHIN_WASM_JIT_LEAN_FALLBACK=0: write back every cached register before
++// handing an instruction to the Interpreter, as before.
++static bool s_lean_fallback = true;
++
++// The GPRs and FPRs to write back before the Interpreter runs `inst`: the
++// ones it reads, by Dolphin's instruction table (the flags its JITs
++// allocate registers by), and the FPR it writes (some writes keep the other
++// half, which the Interpreter takes from PowerPCState). false: the table
++// can't say exactly (register ranges, rC): write back everything.
++static bool InterpreterRegs(UGeckoInstruction inst, u32& gprs, u32& fprs)
++{
++  // lmw, stmw, lswi, lswx, stswi, stswx: register ranges
++  if (inst.OPCD == 46 || inst.OPCD == 47 ||
++      (inst.OPCD == 31 && (inst.SUBOP10 == 597 || inst.SUBOP10 == 533 ||
++                           inst.SUBOP10 == 725 || inst.SUBOP10 == 661)))
++    return false;
++  const GekkoOPInfo* info = PPCTables::GetOpInfo(inst, 0);
++  if (!info)
++    return false;
++  const u64 f = info->flags;
++  if (f & FL_IN_C)
++    return false;
++  gprs = fprs = 0;
++  if (f & FL_IN_A)
++    gprs |= 1u << inst.RA;
++  if ((f & FL_IN_A0) && inst.RA != 0)
++    gprs |= 1u << inst.RA;
++  if (f & FL_IN_B)
++    gprs |= 1u << inst.RB;
++  if (f & FL_IN_S)
++    gprs |= 1u << inst.RS;
++  if (f & FL_IN_FLOAT_A)
++    fprs |= 1u << inst.FA;
++  if (f & FL_IN_FLOAT_B)
++    fprs |= 1u << inst.FB;
++  if (f & FL_IN_FLOAT_C)
++    fprs |= 1u << inst.FC;
++  if (f & FL_IN_FLOAT_S)
++    fprs |= 1u << inst.FS;
++  if (f & (FL_IN_FLOAT_D | FL_OUT_FLOAT_D))
++    fprs |= 1u << inst.FD;
++  return true;
++}
++
 +class Emitter
 +{
 +public:
@@ -2807,6 +2851,60 @@ index 0000000000..b4d805b11b
 +      dirty = 0;
 +    FlushF(keep_dirty);
 +  }
++  // Before the Interpreter runs `inst`: write back just what it needs
++  // (InterpreterRegs), keeping every register's state like Flush(true).
++  // false: not known, the caller writes back as before.
++  bool FlushFor(UGeckoInstruction inst)
++  {
++    u32 g = 0, f = 0;
++    if (!s_lean_fallback || !InterpreterRegs(inst, g, f))
++      return false;
++    ever_dirty |= dirty;
++    for (u32 r = 0; r < 32; r++)
++    {
++      if (!((dirty & g) & (1u << r)))
++        continue;
++      c.I32ConstU(m.ppc);
++      c.LocalGet(L_GPR0 + r);
++      c.I32Store(m.gpr + 4 * r);
++    }
++    for (u32 r = 0; r < 32; r++)
++    {
++      if (!(f & (1u << r)))
++        continue;
++      for (u32 h = 0; h < 2; h++)
++      {
++        const u32 b = 2 * r + h;
++        if (!((fdirty >> b) & 1))
++          continue;
++        c.I32ConstU(m.ppc);
++        c.LocalGet(L_PS0 + b);
++        c.F64Store(PSOff(r, h));
++      }
++    }
++    return true;
++  }
++  // After the Interpreter ran `inst` (FlushFor): its GPR results from
++  // PowerPCState (FPRs: the caller's ReloadF).
++  void ReloadWritten(UGeckoInstruction inst)
++  {
++    const GekkoOPInfo* info = PPCTables::GetOpInfo(inst, 0);
++    const u64 f = info ? info->flags : 0;
++    u32 out = 0;
++    if (f & FL_OUT_D)
++      out |= 1u << inst.RD;
++    if (f & FL_OUT_A)
++      out |= 1u << inst.RA;
++    for (u32 r = 0; r < 32; r++)
++    {
++      if (!(out & (1u << r)))
++        continue;
++      Reload(r);
++      loaded |= 1u << r;
++      dirty &= ~(1u << r);
++    }
++  }
++
 +  // After something that may have written registers in PowerPCState.
 +  void Invalidate()
 +  {
@@ -3815,6 +3913,8 @@ index 0000000000..b4d805b11b
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_known_npc = true;
++static bool s_nan_inline = true;  // DOLPHIN_WASM_JIT_NAN_INLINE
++static bool s_inf_rules = true;   // DOLPHIN_WASM_JIT_INF_RULES
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -3980,10 +4080,13 @@ index 0000000000..b4d805b11b
 +    body();
 +    c.Br(1);
 +    c.End();
-+    if (reads_gprs)
-+      e.Flush(true);
-+    else
-+      e.FlushF(true);  // the Interpreter reads FPRs from PowerPCState
++    if (!e.FlushFor(inst))
++    {
++      if (reads_gprs)
++        e.Flush(true);
++      else
++        e.FlushF(true);  // the Interpreter reads FPRs from PowerPCState
++    }
 +    fallback();
 +    c.End();
 +    return true;
@@ -3992,6 +4095,53 @@ index 0000000000..b4d805b11b
 +  // Raw result of a single-precision op on halves (ha of a, hb of b/c)
 +  // into `dst` (f64 local); branches to 0 on cases left to the Interpreter.
 +  enum class Op { Add, Sub, Mul, Div, Madd, Msub };
++  // An infinite result (dst): the Interpreter's rules for it (NI_add, NI_sub,
++  // NI_madd_msub clear FPSCR.FI and FR when an operand is infinite; NI_div
++  // raises ZX when the divisor is zero: left to the Interpreter). Any
++  // infinite operand makes the result infinite or NaN, so only an infinite
++  // result needs looking at. `slow`: the Interpreter's label, from here.
++  // DOLPHIN_WASM_JIT_INF_RULES=0: as before (not applied).
++  auto inf_rules = [&](Op op, u32 dst, const std::vector<std::function<void()>>& operands, u32 slow) {
++    if (!s_inf_rules || op == Op::Mul)
++      return;
++    c.LocalGet(dst);
++    c.I64ReinterpretF64();
++    c.I64Const(0x7FFFFFFFFFFFFFFFLL);
++    c.I64And();
++    c.I64Const(0x7FF0000000000000LL);
++    c.I64Eq();
++    c.If();
++    if (op == Op::Div)
++    {
++      operands[1]();
++      c.F64Const(0.0);
++      c.F64Eq();
++      c.BrIf(slow + 1);  // ZX
++    }
++    else
++    {
++      for (std::size_t k = 0; k < operands.size(); k++)
++      {
++        operands[k]();
++        c.I64ReinterpretF64();
++        c.I64Const(0x7FFFFFFFFFFFFFFFLL);
++        c.I64And();
++        c.I64Const(0x7FF0000000000000LL);
++        c.I64Eq();
++        if (k)
++          c.I32Or();
++      }
++      c.If();
++      c.I32ConstU(e.m.ppc);
++      c.I32ConstU(e.m.ppc);
++      c.I32Load(e.m.fpscr);
++      c.I32ConstU(~((1u << 17) | (1u << 18)));  // FI, FR
++      c.I32And();
++      c.I32Store(e.m.fpscr);
++      c.End();
++    }
++    c.End();
++  };
 +  auto single_raw = [&](Op op, u32 fa, u32 ha, u32 fb, u32 hb, u32 fc, u32 hc, u32 dst) {
 +    switch (op)
 +    {
@@ -4040,14 +4190,102 @@ index 0000000000..b4d805b11b
 +      c.BrIf(0);
 +      break;
 +    }
-+    e.BrIfNaN(dst, 0);
++    // A NaN result: the Interpreter's rules inline (NI_add/sub/mul/div,
++    // NI_madd_msub), for quiet NaN operands: FPSCR.FI and FR cleared, the
++    // first NaN operand quieted (a, then b, then c for the multiply-adds;
++    // a, then Force25Bit(c) for multiplies). A signalling NaN operand
++    // (VXSNAN) or no NaN operand at all (an invalid operation: VXIMZ, VXISI,
++    // VXZDZ, VXIDI) sets exception bits: those still go to the Interpreter.
++    // DOLPHIN_WASM_JIT_NAN_INLINE=0: every NaN result goes to the Interpreter.
++    std::vector<std::function<void()>> operands;
++    auto ps = [&](u32 r, u32 h) { return [&e, r, h] { e.PushPS(r, h); }; };
++    switch (op)
++    {
++    case Op::Add:
++    case Op::Sub:
++    case Op::Div:
++      operands = {ps(fa, ha), ps(fb, hb)};
++      break;
++    case Op::Mul:
++      operands = {ps(fa, ha), [&e] { e.Force25Bit(L_F5); }};
++      break;
++    case Op::Madd:
++    case Op::Msub:
++      operands = {ps(fa, ha), ps(fb, hb), [&c] { c.LocalGet(L_F5); }};
++      break;
++    }
++    inf_rules(op, dst, operands, 0);
++    if (!s_nan_inline)
++    {
++      e.BrIfNaN(dst, 0);
++      return;
++    }
++    c.LocalGet(dst);
++    c.LocalGet(dst);
++    c.F64Ne();
++    c.If();  // the result is NaN
++    for (const auto& push : operands)
++    {
++      // signalling NaN: exponent all ones, quiet bit clear, fraction != 0
++      push();
++      c.I64ReinterpretF64();
++      c.LocalTee(L_X2);
++      c.I64Const(0x7FF8000000000000LL);
++      c.I64And();
++      c.I64Const(0x7FF0000000000000LL);
++      c.I64Eq();
++      c.LocalGet(L_X2);
++      c.I64Const(0x000FFFFFFFFFFFFFLL);
++      c.I64And();
++      c.I64Const(0);
++      c.I64Ne();
++      c.I32And();
++      c.BrIf(1);  // Interpreter (VXSNAN)
++    }
++    // FPSCR.FI = FPSCR.FR = 0
++    c.I32ConstU(e.m.ppc);
++    c.I32ConstU(e.m.ppc);
++    c.I32Load(e.m.fpscr);
++    c.I32ConstU(~((1u << 17) | (1u << 18)));
++    c.I32And();
++    c.I32Store(e.m.fpscr);
++    c.Block();  // $picked
++    for (const auto& push : operands)
++    {
++      push();
++      c.LocalTee(L_F4);
++      c.LocalGet(L_F4);
++      c.F64Ne();
++      c.If();
++      c.LocalGet(L_F4);
++      c.I64ReinterpretF64();
++      c.I64Const(0x0008000000000000LL);  // MakeQuiet
++      c.I64Or();
++      c.F64ReinterpretI64();
++      c.LocalSet(dst);
++      c.Br(1);  // $picked
++      c.End();
++    }
++    c.Br(2);  // no NaN operand: an invalid operation, Interpreter
++    c.End();  // $picked
++    c.End();  // if NaN
 +  };
 +  // dst = ForceSingle(src), negated for the nmadd/nmsub forms (src isn't NaN)
++  // (the negated forms leave a NaN as it is, like the Interpreter)
 +  auto to_single = [&](u32 src, u32 dst, bool negate) {
 +    e.ForceSingle(src);
-+    if (negate)
-+      c.F64Neg();
 +    c.LocalSet(dst);
++    if (negate)
++    {
++      c.LocalGet(dst);
++      c.F64Neg();
++      c.LocalGet(dst);
++      c.LocalGet(dst);
++      c.LocalGet(dst);
++      c.F64Eq();  // not NaN: negated
++      c.Select();
++      c.LocalSet(dst);
++    }
 +  };
 +
 +  const u32 fd = inst.FD, fa = inst.FA, fb = inst.FB, fc = inst.FC;
@@ -4353,7 +4591,8 @@ index 0000000000..b4d805b11b
 +      e.SetGPRFromLocal(inst.RA, L_EA);
 +    c.Br(1);
 +    c.End();  // $slow
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    if (update)
 +      e.Reload(inst.RA);
@@ -4567,6 +4806,26 @@ index 0000000000..b4d805b11b
 +        [&] {
 +          single_raw(op, fa, 0, fb, 0, fc, 0, L_F0);
 +          to_single(L_F0, L_F2, neg);
++          // fmulsx: FI = FR = 0; fmaddsx: FI = (product != result), FR = 0
++          // (Interpreter_FloatingPoint.cpp; the other forms leave them).
++          if (s_inf_rules && (inst.SUBOP5 == 25 || inst.SUBOP5 == 29))
++          {
++            c.I32ConstU(e.m.ppc);
++            c.I32ConstU(e.m.ppc);
++            c.I32Load(e.m.fpscr);
++            c.I32ConstU(~((1u << 17) | (1u << 18)));
++            c.I32And();
++            if (inst.SUBOP5 == 29)
++            {
++              c.LocalGet(L_F0);
++              c.LocalGet(L_F2);
++              c.F64Ne();
++              c.I32Const(17);
++              c.I32Shl();
++              c.I32Or();
++            }
++            c.I32Store(e.m.fpscr);
++          }
 +          e.StorePSFromLocal(fd, 0, L_F2);
 +          e.StorePSFromLocal(fd, 1, L_F2);
 +        },
@@ -4599,9 +4858,24 @@ index 0000000000..b4d805b11b
 +            default: c.F64Mul(); break;
 +            }
 +            c.LocalSet(L_F0);
++            {
++              const Op dop = inst.SUBOP5 == 18 ? Op::Div : inst.SUBOP5 == 20 ? Op::Sub :
++                             inst.SUBOP5 == 21 ? Op::Add : Op::Mul;
++              const u32 second = inst.SUBOP5 == 25 ? fc : fb;
++              inf_rules(dop, L_F0, {[&] { e.PushPS(fa, 0); }, [&] { e.PushPS(second, 0); }}, 0);
++            }
 +            e.BrIfNaN(L_F0, 0);
 +            e.ForceDouble(L_F0);
 +            c.LocalSet(L_F2);
++            if (s_inf_rules && inst.SUBOP5 == 25)  // fmulx: FI = FR = 0
++            {
++              c.I32ConstU(e.m.ppc);
++              c.I32ConstU(e.m.ppc);
++              c.I32Load(e.m.fpscr);
++              c.I32ConstU(~((1u << 17) | (1u << 18)));
++              c.I32And();
++              c.I32Store(e.m.fpscr);
++            }
 +            e.StorePSFromLocal(fd, 0, L_F2);
 +          },
 +          false);
@@ -4623,6 +4897,8 @@ index 0000000000..b4d805b11b
 +            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitFma)));
 +            c.CallIndirect(WasmJit::TYPE_F_FFF);
 +            c.LocalSet(L_F0);
++            inf_rules(Op::Madd, L_F0,
++                      {[&] { e.PushPS(fa, 0); }, [&] { e.PushPS(fb, 0); }, [&] { e.PushPS(fc, 0); }}, 0);
 +            e.BrIfNaN(L_F0, 0);
 +            e.ForceDouble(L_F0);
 +            if (neg)
@@ -4779,7 +5055,8 @@ index 0000000000..b4d805b11b
 +          single_raw(Op::Add, fa, 0, fb, 1, 0, 0, L_F0);
 +          e.PushPS(fc, sum0 ? 1 : 0);
 +          c.LocalSet(L_F1);
-+          e.BrIfNaN(L_F1, 0);
++          if (!s_nan_inline)
++            e.BrIfNaN(L_F1, 0);  // (only ForceSingle'd: no NaN rule applies)
 +          to_single(L_F0, L_F2, false);
 +          to_single(L_F1, L_F3, false);
 +          e.StorePSFromLocal(fd, sum0 ? 0 : 1, L_F2);
@@ -5011,7 +5288,8 @@ index 0000000000..b4d805b11b
 +    c.End();  // $slow
 +    e.loaded = loaded0;
 +    e.dirty = dirty0;
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    c.End();  // $done
 +    return true;
@@ -5046,7 +5324,8 @@ index 0000000000..b4d805b11b
 +    c.End();  // $slow
 +    e.loaded = loaded0;
 +    e.dirty = dirty0;
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    c.End();  // $done
 +    return true;
@@ -5123,7 +5402,8 @@ index 0000000000..b4d805b11b
 +    // The fast path's writes to rD/rA didn't happen on this path.
 +    e.loaded = loaded0;
 +    e.dirty = dirty0;
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    if (!store)
 +      e.Reload(rd);
@@ -5362,7 +5642,8 @@ index 0000000000..b4d805b11b
 +    c.End();  // $slow
 +    e.loaded = loaded0;
 +    e.dirty = dirty0;
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    if (!store)
 +      for (u32 r = first; r < 32; r++)
@@ -5583,7 +5864,8 @@ index 0000000000..b4d805b11b
 +    e.SetGPRFromLocal(rd, L_V);
 +    c.Br(1);
 +    c.End();
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    e.Reload(rd);
 +    c.End();
@@ -5680,7 +5962,8 @@ index 0000000000..b4d805b11b
 +    }
 +    c.Br(1);
 +    c.End();
-+    e.Flush(true);
++    if (!e.FlushFor(inst))
++      e.Flush(true);
 +    fallback();
 +    if (xo == 339)
 +      e.Reload(rd);
@@ -6017,6 +6300,9 @@ index 0000000000..b4d805b11b
 +  s_inline_broken = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_BROKEN", 1) != 0;
 +  s_gp_last = WebGLDebugFlag("DOLPHIN_WASM_JIT_GP_LAST", 1) != 0;
 +  s_known_npc = WebGLDebugFlag("DOLPHIN_WASM_JIT_KNOWN_NPC", 1) != 0;
++  s_nan_inline = WebGLDebugFlag("DOLPHIN_WASM_JIT_NAN_INLINE", 1) != 0;
++  s_inf_rules = WebGLDebugFlag("DOLPHIN_WASM_JIT_INF_RULES", 1) != 0;
++  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
 +  s_psq_quant = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_QUANT", 1) != 0;
 +  s_exit_cache_on = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXITCACHE", 1) != 0;
@@ -6847,10 +7133,19 @@ index 0000000000..b4d805b11b
 +      if (!(mode >= 2 && EmitInline(emitter, op.inst, op.current_pc, branch_watch,
 +                                     call_interpreter)))
 +      {
-+        emitter.Flush();
 +        whole_fallback = true;
-+        call_interpreter();
-+        emitter.Invalidate();
++        if (emitter.FlushFor(op.inst))
++        {
++          // Only what it reads written back; only what it writes reloaded.
++          call_interpreter();
++          emitter.ReloadWritten(op.inst);
++        }
++        else
++        {
++          emitter.Flush();
++          call_interpreter();
++          emitter.Invalidate();
++        }
 +        if (!s_wasm_dry)
 +          dolphin_wasm_jit_note_fallback(PPCTables::GetInstructionName(op.inst, op.current_pc));
 +      }

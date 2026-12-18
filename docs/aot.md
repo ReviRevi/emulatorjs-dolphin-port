@@ -405,3 +405,43 @@ thread, and the JIT's own switches (`DOLPHIN_WASM_JIT`, `_DISABLE`,
 `_FPRCACHE`, `_FPR_DEFER`, `_INLINE_CHECKFPU`, `_INLINE_BROKEN`,
 `_GP_LAST`, `_KNOWN_NPC`, `_EXIT_COUNT`, `_PSQ_QUANT`, `_EXITCACHE`,
 `_RETCACHE`) now go through it. Changing a switch takes a game restart.
+
+## Cheaper trips to the Interpreter; NaN and infinity rules inline (2026-12-17)
+
+The exit counts from Mario Superstar Baseball, Wind Waker and Fortune Street
+showed where compiled code still hands work to the Interpreter: system
+instructions (`mtmsr`, `mtspr`, `mfspr`, `mftb`, `rfi`, `sc`: 70% of
+Fortune Street's), paired-single math with NaN results (millions in MSB),
+and quantized loads/stores.
+
+- **Narrowed write-backs** (`DOLPHIN_WASM_JIT_LEAN_FALLBACK=0` for the old
+  behaviour). Every trip used to write back every dirty register (and a
+  whole-instruction fallback then reloaded all of them). Now only the GPRs
+  and FPRs the instruction reads are written back, plus the FPR it writes
+  (some writes keep the other half, which the Interpreter takes from
+  memory), by Dolphin's instruction table (`PPCTables` flags: the same ones
+  its JITs allocate registers by); a whole-instruction fallback reloads only
+  what it writes. Load/store-multiple and string instructions (register
+  ranges) and anything with an rC input keep the full write-back.
+- **NaN results inline** (`DOLPHIN_WASM_JIT_NAN_INLINE=0`): for
+  single-precision and paired arithmetic, the Interpreter's NaN rules
+  (NI_add/sub/mul/div, NI_madd_msub): FPSCR.FI and FR cleared; the first
+  NaN operand (a, b, c for the multiply-adds, which test the unrounded c; a
+  then Force25Bit(c) for multiplies) quieted; the negated forms leave a NaN
+  un-negated. A signalling NaN or an invalid operation (exception bits) still
+  goes to the Interpreter. `ps_sum0/1` no longer bail on a NaN pass-through
+  half (it is only rounded to single).
+- **FPSCR rules the fast paths were missing** (`DOLPHIN_WASM_JIT_INF_RULES=0`):
+  add/sub/multiply-add clear FI and FR when an operand is infinite; divide
+  by zero (an infinite result with a zero divisor) goes to the Interpreter
+  for ZX; `fmuls`/`fmul` clear FI and FR; `fmadds` sets FI = (product !=
+  single result) and clears FR. Single and double forms.
+
+Checked with a new test, `test-content/nantest`: 22 single/paired operations
+on quiet and signalling NaNs, infinities, zeros, normals and a subnormal,
+recording each result and FPSCR with FI/FR set before every op. Masking only
+FPRF (which Dolphin's JITs don't compute by default), the checksum equals
+the Interpreter's (`956f deca`) with the JIT and AOT, NaN inline on and off;
+per operation, all 22 match. Before these changes, `fmuls`/`fmadds` and the
+infinity cases already differed from the Interpreter in FI/FR. All other
+test checksums unchanged.
