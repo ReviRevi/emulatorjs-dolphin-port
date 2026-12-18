@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..aae16bed69
+index 0000000000..505dfcd7ea
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6194 @@
+@@ -0,0 +1,6206 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -6539,6 +6539,18 @@ index 0000000000..aae16bed69
 +  };
 +  auto call_callback = [&](AnyCallback cb, const u8* payload) {
 +    count_exit(callback_name(cb), true);
++    // CheckIdle only compares npc with the idle loop's address and may tell
++    // CoreTiming to skip ahead; it never touches a CPU register and always
++    // returns nonzero: no write-back, nothing to reload.
++    if (s_lean_fallback && cb == AnyCallbackCast(CheckIdle))
++    {
++      c.I32ConstU(ppc);
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(payload)));
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(cb)));
++      c.CallIndirect(TYPE_I_II);
++      c.Drop();
++      return;
++    }
 +    // if (cb(ppc_state, payload) == 0) return;
 +    emitter.Flush();
 +    c.I32ConstU(ppc);

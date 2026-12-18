@@ -466,3 +466,13 @@ The undefined types 1-3 still go to the Interpreter.
 psqtest (GQR1-7 random integer types/scales every pass): exits to the
 Interpreter 1.76 M -> 0; checksum unchanged with the JIT and AOT. Other
 tests unchanged; colorbars draws.
+
+## CheckIdle without a register write-back (2026-12-17)
+
+`CheckIdle` (an idle loop's callback: if npc is the loop's address, tell
+CoreTiming to skip ahead) went through the generic callback path, which
+writes back every cached register and forgets them all. It never touches a
+CPU register (npc and downcount live in memory) and always returns nonzero,
+so it's now just the call. Part of `DOLPHIN_WASM_JIT_LEAN_FALLBACK`.
+0.5-1.5 M calls per run in the MSB/WW/Fortune Street exit counts. Test
+checksums unchanged; nantest's idle loop (385 k CheckIdle calls) correct.
