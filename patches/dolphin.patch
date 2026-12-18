@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..4b28ed8c88
+index 0000000000..7961601628
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6565 @@
+@@ -0,0 +1,6599 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2830,6 +2830,28 @@ index 0000000000..4b28ed8c88
 +  Core::System& system = *s_helper_system;
 +  system.GetPowerPC().WriteFullTimeBaseValue(system.GetSystemTimers().GetFakeTimeBase());
 +  return system.GetPPCState().spr[index];
++}
++
++// mtspr DMAL (after the value is stored): Interpreter::mtspr's DMAL case, the
++// locked cache <-> memory DMA (done at once, as there), then DMA_T cleared.
++static u32 WasmJitDMAL(u32, u32)
++{
++  Core::System& system = *s_helper_system;
++  PowerPC::PowerPCState& ppc_state = system.GetPPCState();
++  if (DMAL(ppc_state).DMA_T)
++  {
++    const u32 mem_address = DMAU(ppc_state).MEM_ADDR << 5;
++    const u32 cache_address = DMAL(ppc_state).LC_ADDR << 5;
++    u32 length = ((DMAU(ppc_state).DMA_LEN_U << 2) | DMAL(ppc_state).DMA_LEN_L);
++    if (length == 0)
++      length = 128;
++    if (DMAL(ppc_state).DMA_LD)
++      system.GetMMU().DMA_MemoryToLC(cache_address, mem_address, length);
++    else
++      system.GetMMU().DMA_LCToMemory(mem_address, cache_address, length);
++  }
++  DMAL(ppc_state).DMA_T = 0;
++  return 0;
 +}
 +
 +class Emitter
@@ -4020,6 +4042,7 @@ index 0000000000..4b28ed8c88
 +static bool s_plain_sprs = true;  // DOLPHIN_WASM_JIT_PLAIN_SPRS
 +static bool s_inline_mtmsr = true;  // DOLPHIN_WASM_JIT_INLINE_MTMSR
 +static bool s_inline_hid0 = true;   // DOLPHIN_WASM_JIT_INLINE_HID0
++static bool s_inline_dmal = true;   // DOLPHIN_WASM_JIT_INLINE_DMAL
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -6311,7 +6334,9 @@ index 0000000000..4b28ed8c88
 +    // invalidate the instruction cache, which throws away compiled code): a
 +    // value with ICFI goes to the Interpreter, any other is stored.
 +    const bool hid0 = xo == 467 && index == SPR_HID0 && s_inline_hid0;
-+    const bool plain = user || hid0 || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
++    // DMAL: the value is stored, then the helper runs the DMA it starts.
++    const bool dmal = xo == 467 && index == SPR_DMAL && s_inline_dmal && s_exact_helpers;
++    const bool plain = user || hid0 || dmal || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
 +                       (index >= SPR_SPRG0 && index < SPR_SPRG0 + 4) ||
 +                       (s_plain_sprs && (xo == 339 ? !mf_special(index) : !mt_special(index)));
 +    if (!plain)
@@ -6367,6 +6392,14 @@ index 0000000000..4b28ed8c88
 +        c.BrIf(0);
 +      }
 +      e.SetSPR(index, [&] { c.LocalGet(L_V); });
++      if (dmal)
++      {
++        c.I32Const(0);
++        c.I32Const(0);
++        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitDMAL)));
++        c.CallIndirect(WasmJit::TYPE_I_II);
++        c.Drop();
++      }
 +      if (index == SPR_XER)
 +      {
 +        // SetXER: stringctrl = BYTE_COUNT + (BYTE_CMP << 8); ca; so_ov = (SO << 1) + OV
@@ -6745,6 +6778,7 @@ index 0000000000..4b28ed8c88
 +  s_plain_sprs = WebGLDebugFlag("DOLPHIN_WASM_JIT_PLAIN_SPRS", 1) != 0;
 +  s_inline_mtmsr = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_MTMSR", 1) != 0;
 +  s_inline_hid0 = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_HID0", 1) != 0;
++  s_inline_dmal = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_DMAL", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;

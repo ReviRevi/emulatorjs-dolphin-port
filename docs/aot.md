@@ -514,3 +514,13 @@ From the exit reports: TP, WW and Fortune Street spend 16–23% of their remaini
 Switches: `DOLPHIN_WASM_JIT_INLINE_HID0` (default on); the time base helper is under `DOLPHIN_WASM_JIT_EXACT_HELPERS`.
 
 Test: `test-content/sprtest` — PPCSync-style HID0 ABE set/restore, other HID0 bits toggled, an occasional ICFI write, all read back; time base read with mftb and mfspr, both halves, checked monotonic. Interpreter = JIT = AOT, switches on and off: `4580 fba3`. In it, exits go from 1.41M (HID0, TL, TU) to 0. All earlier checksums unchanged.
+
+## DMAL through a helper
+
+From the exit reports: Fortune Street spends 8% of its exits (1.33M) on `mtspr 923 (DMAL)`, the locked cache DMA it uses heavily.
+
+- **mtspr DMAL**: the compiled code stores the value (privilege check as for the other SPRs), then calls `WasmJitDMAL`, which is `Interpreter::mtspr`'s DMAL case: if DMA_T is set, the copy between RAM and the locked cache (`MMU::DMA_MemoryToLC` / `DMA_LCToMemory`, at once, as there; 0 blocks means 128; the EFB and MMIO special cases included), then DMA_T cleared. SPRs are never held in locals, so the helper sees the stored DMAL and DMAU, and the compiled code's next `mfspr 923` sees DMA_T cleared. The copy only touches RAM and the locked cache, so the GPRs held in locals stay as they are (no write-back/reload as the fallback did).
+
+Switch: `DOLPHIN_WASM_JIT_INLINE_DMAL` (default on; also needs `DOLPHIN_WASM_JIT_EXACT_HELPERS`).
+
+Test: `test-content/dmatest` — 3000 random DMAs RAM → locked cache (1–127 blocks and 0 = 128), every word read back and changed in the locked cache, then locked cache → RAM with the 8 words after checked untouched; DMA_T polled as games do, DMAL/DMAU read back. JIT with the fallback (300beb9) = this commit, AOT on and off: `de71 abd7`. In it, DMAL exits go 660k → 0. All earlier checksums unchanged.
