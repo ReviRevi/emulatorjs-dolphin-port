@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..7d3f7144c5
+index 0000000000..51f50afe0e
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,7032 @@
+@@ -0,0 +1,7245 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2843,6 +2843,42 @@ index 0000000000..7d3f7144c5
 +}
 +// DOLPHIN_WASM_JIT_INLINE_RFI
 +static bool s_inline_rfi = true;
++// mtmsr with an exception to take: after the inline store, what
++// Interpreter::mtmsr does next (MSRUpdated and CheckFPExceptions are no-ops
++// under the inline path's guards): CheckExceptions, from pc/npc as written.
++static u32 WasmJitCheckExceptions(u32, u32)
++{
++  s_helper_system->GetPowerPC().CheckExceptions();
++  return 0;
++}
++// DOLPHIN_WASM_JIT_MTMSR_EXC: that through the helper instead of the Interpreter
++static bool s_mtmsr_exc = true;
++// DOLPHIN_WASM_JIT_INLINE_DEC: mtspr/mfspr DEC through the helpers below
++static bool s_inline_dec = true;
++// mtspr DEC (after the new value is stored; `old_value` is DEC before):
++// Interpreter::mtspr's DEC case. The downcount lives in PowerPCState, so
++// DecrementerSet's GetTicks and the event it schedules (which may shorten
++// the slice) see exactly what the Interpreter would.
++static u32 WasmJitDECWrite(u32 old_value, u32)
++{
++  Core::System& system = *s_helper_system;
++  PowerPC::PowerPCState& ppc_state = system.GetPPCState();
++  if ((old_value >> 31) == 0 && (ppc_state.spr[SPR_DEC] >> 31) != 0)
++    ppc_state.Exceptions |= EXCEPTION_DECREMENTER;
++  system.GetSystemTimers().DecrementerSet();
++  return 0;
++}
++// mfspr DEC: Interpreter::mfspr's DEC case (still counting: the current value).
++static u32 WasmJitDECRead(u32, u32)
++{
++  Core::System& system = *s_helper_system;
++  PowerPC::PowerPCState& ppc_state = system.GetPPCState();
++  if ((ppc_state.spr[SPR_DEC] & 0x80000000) == 0)
++    ppc_state.spr[SPR_DEC] = system.GetSystemTimers().GetFakeDecrementer();
++  return ppc_state.spr[SPR_DEC];
++}
++// DOLPHIN_WASM_JIT_INLINE_FPSCR: mffs/mtfsf/mtfsfi/mtfsb0/mtfsb1 compiled
++static bool s_inline_fpscr = true;
 +
 +// A load/store's slow path without the Interpreter: the MMU access its
 +// lbz/lhz/lwz/stb/sth/stw does (m_mmu.Read<T>(EA) / Write<T>(rS, EA)); the
@@ -5136,6 +5172,133 @@ index 0000000000..7d3f7144c5
 +  if (inst.Rc)  // CR1 updates: Interpreter
 +    return false;
 +
++  // ---------------- FPSCR moves ----------------
++  // mffs: FD.ps0 = 0xFFF8000000000000 | FPSCR. mtfsf/mtfsfi/mtfsb0/mtfsb1
++  // (Interpreter_SystemRegisters.cpp): the new FPSCR, then FPSCRUpdated =
++  // UpdateFPExceptionSummary (VX and FEX recomputed; a program exception if
++  // FEX with MSR.FE0/FE1) + RoundingModeUpdated (nothing on WASM: the
++  // generic SetSIMDMode is empty). Inline when no exception results: then
++  // just the store. Otherwise the Interpreter, before anything is stored.
++  // UReg_FPSCR's = and |= drop the reserved bit 20 (0x800, UReg_FPSCR::mask),
++  // so mtfsf, mtfsfi and mtfsb1 of a non-exception bit do too; mtfsb0 and
++  // SetFPException work on Hex directly.
++  if (inst.OPCD == 63 && s_inline_fpscr &&
++      (inst.SUBOP10 == 583 || inst.SUBOP10 == 711 || inst.SUBOP10 == 134 ||
++       inst.SUBOP10 == 70 || inst.SUBOP10 == 38))
++  {
++    if (inst.SUBOP10 == 583)  // mffs
++    {
++      c.I64Const(static_cast<s64>(0xFFF8000000000000ULL));
++      c.I32ConstU(e.m.ppc);
++      c.I32Load(e.m.fpscr);
++      c.I64ExtendI32U();
++      c.I64Or();
++      c.LocalSet(L_X);
++      e.StorePSBitsFromLocal(inst.FD, 0, L_X);
++      return true;
++    }
++    return with_fallback(
++        [&] {
++          c.I32ConstU(e.m.ppc);
++          c.I32Load(e.m.fpscr);
++          c.LocalTee(L_T);
++          switch (inst.SUBOP10)
++          {
++          case 711:  // mtfsf: fields of FB's low word
++          {
++            u32 m = 0;
++            for (u32 i = 0; i < 8; i++)
++              if ((inst.FM & (1U << i)) != 0)
++                m |= 0xFU << (i * 4);
++            c.I32ConstU(~m);
++            c.I32And();
++            e.PushPSBits(inst.FB, 0);
++            c.I32WrapI64();
++            c.I32ConstU(m);
++            c.I32And();
++            c.I32Or();
++            c.I32ConstU(UReg_FPSCR::mask);
++            c.I32And();
++            break;
++          }
++          case 134:  // mtfsfi
++          {
++            const u32 mask = 0xF0000000u >> (4 * inst.CRFD);
++            const u32 imm = ((inst.hex << 16) & 0xF0000000u) >> (4 * inst.CRFD);
++            c.I32ConstU(~mask);
++            c.I32And();
++            c.I32ConstU(imm);
++            c.I32Or();
++            c.I32ConstU(UReg_FPSCR::mask);
++            c.I32And();
++            break;
++          }
++          case 70:  // mtfsb0
++            c.I32ConstU(~(0x80000000u >> inst.CRBD));
++            c.I32And();
++            break;
++          default:  // mtfsb1: an exception bit sets FX if it wasn't set (SetFPException)
++          {
++            const u32 b = 0x80000000u >> inst.CRBD;
++            c.I32ConstU((b & FPSCR_ANY_X) != 0 ? b : (b & UReg_FPSCR::mask));
++            c.I32Or();
++            if ((b & FPSCR_ANY_X) != 0)
++            {
++              c.I32Const(0);
++              c.I32ConstU(FPSCR_FX);
++              c.LocalGet(L_T);
++              c.I32ConstU(b);
++              c.I32And();
++              c.Select();  // (old & b) ? 0 : FX
++              c.I32Or();
++            }
++            break;
++          }
++          }
++          // VX = any VX* bit; FEX = any exception bit with its enable
++          c.I32ConstU(~(FPSCR_VX | FPSCR_FEX));
++          c.I32And();
++          c.LocalTee(L_V);
++          c.I32ConstU(FPSCR_VX);
++          c.I32Const(0);
++          c.LocalGet(L_V);
++          c.I32ConstU(FPSCR_VX_ANY);
++          c.I32And();
++          c.Select();
++          c.I32Or();
++          c.LocalTee(L_V);
++          c.I32ConstU(FPSCR_FEX);
++          c.I32Const(0);
++          c.LocalGet(L_V);
++          c.I32Const(22);
++          c.I32ShrU();
++          c.LocalGet(L_V);
++          c.I32And();
++          c.I32ConstU(FPSCR_ANY_E);
++          c.I32And();
++          c.Select();
++          c.I32Or();
++          c.LocalTee(L_V);
++          // FEX with FE0/FE1: the program exception, by the Interpreter
++          c.I32ConstU(FPSCR_FEX);
++          c.I32And();
++          c.I32Const(0);
++          c.I32Ne();
++          c.I32ConstU(e.m.ppc);
++          c.I32Load(e.m.msr);
++          c.I32Const((1 << 11) | (1 << 8));  // FE0, FE1
++          c.I32And();
++          c.I32Const(0);
++          c.I32Ne();
++          c.I32And();
++          c.BrIf(0);
++          c.I32ConstU(e.m.ppc);
++          c.LocalGet(L_V);
++          c.I32Store(e.m.fpscr);
++        },
++        false);
++  }
++
 +  // ---------------- compare helper ----------------
 +  // CR field + FPSCR.FPCC from halves of a and b; NaNs -> Interpreter.
 +  auto fcompare = [&](u32 ha, u32 hb) {
@@ -6535,6 +6698,16 @@ index 0000000000..7d3f7144c5
 +    c.I32Load8U(off_pt);
 +    c.I32And();
 +    c.BrIf(0);
++    // An exception CheckExceptions would take: the Interpreter, or (MTMSR_EXC)
++    // the store and then CheckExceptions through the helper. pc and npc are
++    // already written (Interpret<true>), so it sets SRR0/SRR1 and npc as the
++    // Interpreter would, and the block end goes to npc.
++    if (s_mtmsr_exc)
++    {
++      c.I32ConstU(e.m.ppc);
++      c.LocalGet(L_V);
++      c.I32Store(e.m.msr);
++    }
 +    c.I32ConstU(e.m.ppc);
 +    c.I32Load(off_exceptions);
 +    c.I32Const(-1);
@@ -6544,10 +6717,23 @@ index 0000000000..7d3f7144c5
 +    c.I32And();
 +    c.Select();
 +    c.I32And();
-+    c.BrIf(0);
-+    c.I32ConstU(e.m.ppc);
-+    c.LocalGet(L_V);
-+    c.I32Store(e.m.msr);
++    if (s_mtmsr_exc)
++    {
++      c.If();
++      c.I32Const(0);
++      c.I32Const(0);
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitCheckExceptions)));
++      c.CallIndirect(WasmJit::TYPE_I_II);
++      c.Drop();
++      c.End();
++    }
++    else
++    {
++      c.BrIf(0);
++      c.I32ConstU(e.m.ppc);
++      c.LocalGet(L_V);
++      c.I32Store(e.m.msr);
++    }
 +    c.Br(1);
 +    c.End();
 +    if (!e.FlushFor(inst))
@@ -6619,7 +6805,9 @@ index 0000000000..7d3f7144c5
 +    const bool hid0 = xo == 467 && index == SPR_HID0 && s_inline_hid0;
 +    // DMAL: the value is stored, then the helper runs the DMA it starts.
 +    const bool dmal = xo == 467 && index == SPR_DMAL && s_inline_dmal && s_exact_helpers;
-+    const bool plain = user || hid0 || dmal || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
++    // DEC: read or written through the helpers (Interpreter's cases).
++    const bool dec = index == SPR_DEC && s_inline_dec && s_exact_helpers;
++    const bool plain = user || hid0 || dmal || dec || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
 +                       (index >= SPR_SPRG0 && index < SPR_SPRG0 + 4) ||
 +                       (s_plain_sprs && (xo == 339 ? !mf_special(index) : !mt_special(index)));
 +    if (!plain)
@@ -6658,6 +6846,15 @@ index 0000000000..7d3f7144c5
 +        e.SetSPR(index, [&] { c.LocalGet(L_V); });
 +        e.SetGPRFromLocal(rd, L_V);
 +      }
++      else if (dec)
++      {
++        e.SetGPR(rd, [&] {
++          c.I32Const(0);
++          c.I32Const(0);
++          c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitDECRead)));
++          c.CallIndirect(WasmJit::TYPE_I_II);
++        });
++      }
 +      else
 +      {
 +        e.SetGPR(rd, [&] { e.PushSPR(index); });
@@ -6667,6 +6864,11 @@ index 0000000000..7d3f7144c5
 +    {
 +      e.PushGPR(rd);
 +      c.LocalSet(L_V);
++      if (dec)
++      {
++        e.PushSPR(index);  // the old value, for the helper
++        c.LocalSet(L_T);
++      }
 +      if (hid0)
 +      {
 +        c.LocalGet(L_V);
@@ -6680,6 +6882,14 @@ index 0000000000..7d3f7144c5
 +        c.I32Const(0);
 +        c.I32Const(0);
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitDMAL)));
++        c.CallIndirect(WasmJit::TYPE_I_II);
++        c.Drop();
++      }
++      if (dec)
++      {
++        c.LocalGet(L_T);
++        c.I32Const(0);
++        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitDECWrite)));
 +        c.CallIndirect(WasmJit::TYPE_I_II);
 +        c.Drop();
 +      }
@@ -7067,6 +7277,9 @@ index 0000000000..7d3f7144c5
 +  s_gp_update = WebGLDebugFlag("DOLPHIN_WASM_JIT_GP_UPDATE", 1) != 0;
 +  s_single_denormal = WebGLDebugFlag("DOLPHIN_WASM_JIT_SINGLE_DENORMAL", 1) != 0;
 +  s_inline_rfi = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_RFI", 1) != 0;
++  s_inline_dec = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_DEC", 1) != 0;
++  s_mtmsr_exc = WebGLDebugFlag("DOLPHIN_WASM_JIT_MTMSR_EXC", 1) != 0;
++  s_inline_fpscr = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_FPSCR", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
