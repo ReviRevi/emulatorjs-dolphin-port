@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..6d8421173f
+index 0000000000..aae16bed69
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6098 @@
+@@ -0,0 +1,6194 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3915,6 +3915,7 @@ index 0000000000..6d8421173f
 +static bool s_known_npc = true;
 +static bool s_nan_inline = true;  // DOLPHIN_WASM_JIT_NAN_INLINE
 +static bool s_inf_rules = true;   // DOLPHIN_WASM_JIT_INF_RULES
++static bool s_psq_dyn = true;     // DOLPHIN_WASM_JIT_PSQ_DYNAMIC
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -4329,7 +4330,7 @@ index 0000000000..6d8421173f
 +        c.I32Const(16);
 +        c.I32ShrU();
 +      }
-+      if (!s_psq_quant || qtype < 4)
++      if (!s_psq_quant)
 +      {
 +        c.I32Const(7);  // float only
 +        c.I32And();
@@ -4337,113 +4338,207 @@ index 0000000000..6d8421173f
 +      }
 +      else
 +      {
-+        quant_only = true;
-+        c.I32ConstU(0x3F07);  // same type and scale as at compile time
-+        c.I32And();
-+        c.I32ConstU(half & 0x3F07);
-+        c.I32Ne();
-+        c.BrIf(0);
-+        const u32 bytes = (qtype & 1) ? 2 : 1;
-+        const bool sgn = (qtype & 2) != 0;
-+        const u32 total = w ? bytes : 2 * bytes;
-+        if (load)
-+        {
-+          // element (big-endian, (un)signed) times 2^-scale: exact, as the
-+          // Interpreter's float math
-+          const double factor = s_psq_dequant[qscale];
-+          auto dequant = [&](u32 off, u32 dst) {
-+            c.LocalGet(L_HOST);
-+            sgn ? c.I32Load8S(off) : c.I32Load8U(off);
-+            if (bytes == 2)
-+            {
-+              c.I32Const(8);
-+              c.I32Shl();
-+              c.LocalGet(L_HOST);
-+              c.I32Load8U(off + 1);
-+              c.I32Or();
-+            }
-+            c.F64ConvertI32S();
-+            c.F64Const(factor);
-+            c.F64Mul();
-+            c.I64ReinterpretF64();
-+            c.LocalSet(dst);
-+          };
-+          e.Translate(total, false, 0);
-+          dequant(0, L_X);
-+          if (w)
++        // The quantized load/store for integer type `qtype` (4 u8, 5 u16,
++        // 6 s8, 7 s16), its scale pushed by push_scale (f64 factor for
++        // loads, f32 for stores), nested `extra` blocks deeper than $slow.
++        // Ends like the float path (rA for the update forms, then $done).
++        auto quantized = [&](u32 qtype, const std::function<void()>& push_scale, u32 extra) {
++          const u32 bytes = (qtype & 1) ? 2 : 1;
++          const bool sgn = (qtype & 2) != 0;
++          const u32 total = w ? bytes : 2 * bytes;
++          if (load)
 +          {
-+            c.I64Const(0x3FF0000000000000LL);  // 1.0
-+            c.LocalSet(L_X2);
++            // element (big-endian, (un)signed) times 2^-scale: exact, as the
++            // Interpreter's float math
++            auto dequant = [&](u32 off, u32 dst) {
++              c.LocalGet(L_HOST);
++              sgn ? c.I32Load8S(off) : c.I32Load8U(off);
++              if (bytes == 2)
++              {
++                c.I32Const(8);
++                c.I32Shl();
++                c.LocalGet(L_HOST);
++                c.I32Load8U(off + 1);
++                c.I32Or();
++              }
++              c.F64ConvertI32S();
++              push_scale();
++              c.F64Mul();
++              c.I64ReinterpretF64();
++              c.LocalSet(dst);
++            };
++            e.Translate(total, false, extra);
++            dequant(0, L_X);
++            if (w)
++            {
++              c.I64Const(0x3FF0000000000000LL);  // 1.0
++              c.LocalSet(L_X2);
++            }
++            else
++            {
++              dequant(bytes, L_X2);
++            }
++            e.StorePSBitsFromLocal(fd, 0, L_X);
++            e.StorePSBitsFromLocal(fd, 1, L_X2);
 +          }
 +          else
 +          {
-+            dequant(bytes, L_X2);
++            // ScaleAndClamp: float(ps) * 2^scale (f32), clamped, truncated;
++            // NaN goes to the Interpreter
++            const float lo = s_psq_min[qtype & 3], hi = s_psq_max[qtype & 3];
++            auto quant = [&](u32 h, u32 dst) {
++              e.PushPS(fd, h);
++              c.F32DemoteF64();
++              push_scale();
++              c.F32Mul();
++              c.I32ReinterpretF32();
++              c.LocalTee(L_T);
++              c.I32ConstU(0x7fffffff);
++              c.I32And();
++              c.I32ConstU(0x7f800000);
++              c.I32GtU();
++              c.BrIf(extra);  // NaN: $slow
++              c.LocalGet(L_T);
++              c.F32ReinterpretI32();
++              c.F32Const(hi);
++              c.F32Min();
++              c.F32Const(lo);
++              c.F32Max();
++              c.I32TruncF32S();
++              c.LocalSet(dst);
++            };
++            quant(0, L_V);
++            if (!w)
++              quant(1, L_V2);
++            auto storeq = [&] {
++              for (u32 k = 0; k < (w ? 1u : 2u); k++)
++              {
++                const u32 v = k ? L_V2 : L_V;
++                if (bytes == 1)
++                {
++                  c.LocalGet(L_HOST);
++                  c.LocalGet(v);
++                  c.I32Store8(k);
++                }
++                else
++                {
++                  c.LocalGet(L_HOST);
++                  c.LocalGet(v);
++                  c.I32Const(8);
++                  c.I32ShrU();
++                  c.I32Store8(2 * k);
++                  c.LocalGet(L_HOST);
++                  c.LocalGet(v);
++                  c.I32Store8(2 * k + 1);
++                }
++              }
++            };
++            const std::function<void(u32)> gp = [&](u32 x) {
++              e.GatherPipeBegin();
++              storeq();
++              e.GatherPipeEnd(total, 2 + extra + x);  // If -> (x) -> (extra) -> $slow -> $done
++            };
++            if (!update && !s_gp_last)
++              gp(0);  // switched off: the gather-pipe check before the RAM check
++            e.Translate(total, true, extra, !update && s_gp_last ? &gp : nullptr);
++            storeq();
 +          }
-+          e.StorePSBitsFromLocal(fd, 0, L_X);
-+          e.StorePSBitsFromLocal(fd, 1, L_X2);
++          if (update)
++            e.SetGPRFromLocal(inst.RA, L_EA);
++          c.Br(1 + extra);  // $done
++        };
++        if (!s_psq_dyn)
++        {
++          // As compiled: the GQR's type and scale when the block is compiled,
++          // behind a guard (the Interpreter takes over if they change).
++          if (qtype < 4)
++          {
++            c.I32Const(7);  // float only
++            c.I32And();
++            c.BrIf(0);
++          }
++          else
++          {
++            c.I32ConstU(0x3F07);
++            c.I32And();
++            c.I32ConstU(half & 0x3F07);
++            c.I32Ne();
++            c.BrIf(0);
++            quantized(qtype, [&] { load ? c.F64Const(s_psq_dequant[qscale]) : c.F32Const(s_psq_quant_scale[qscale]); }, 0);
++            quant_only = true;
++          }
 +        }
 +        else
 +        {
-+          // ScaleAndClamp: float(ps) * 2^scale (f32), clamped, truncated;
-+          // NaN goes to the Interpreter
-+          const float qf = s_psq_quant_scale[qscale];
-+          const float lo = s_psq_min[qtype & 3], hi = s_psq_max[qtype & 3];
-+          auto quant = [&](u32 h, u32 dst) {
-+            e.PushPS(fd, h);
-+            c.F32DemoteF64();
-+            c.F32Const(qf);
-+            c.F32Mul();
-+            c.I32ReinterpretF32();
-+            c.LocalTee(L_T);
-+            c.I32ConstU(0x7fffffff);
-+            c.I32And();
-+            c.I32ConstU(0x7f800000);
-+            c.I32GtU();
-+            c.BrIf(0);  // NaN: $slow
++          // Whatever the GQR holds when it runs (games set their GQRs after
++          // the AOT pass compiled everything): the compile-time format first
++          // (constants), then any integer type with the scale read now, then
++          // float below. Types 1-3 (undefined): Interpreter.
++          c.LocalSet(L_T);
++          c.Block();  // $float
++          if (qtype >= 4)
++          {
++            c.Block();  // $other
 +            c.LocalGet(L_T);
-+            c.F32ReinterpretI32();
-+            c.F32Const(hi);
-+            c.F32Min();
-+            c.F32Const(lo);
-+            c.F32Max();
-+            c.I32TruncF32S();
-+            c.LocalSet(dst);
++            c.I32ConstU(0x3F07);
++            c.I32And();
++            c.I32ConstU(half & 0x3F07);
++            c.I32Ne();
++            c.BrIf(0);
++            quantized(qtype, [&] { load ? c.F64Const(s_psq_dequant[qscale]) : c.F32Const(s_psq_quant_scale[qscale]); }, 2);
++            c.End();  // $other
++          }
++          c.LocalGet(L_T);
++          c.I32Const(7);
++          c.I32And();
++          c.I32Eqz();
++          c.BrIf(0);  // float: $float
++          // the scale's factor, kept in L_F4 (Translate doesn't touch it)
++          c.LocalGet(L_T);
++          c.I32Const(8);
++          c.I32ShrU();
++          c.I32Const(63);
++          c.I32And();
++          c.I32Const(load ? 3 : 2);
++          c.I32Shl();
++          if (load)
++          {
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(s_psq_dequant)));
++            c.I32Add();
++            c.F64Load();
++          }
++          else
++          {
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(s_psq_quant_scale)));
++            c.I32Add();
++            c.F32Load();
++            c.F64PromoteF32();
++          }
++          c.LocalSet(L_F4);
++          c.Block();  // $t7
++          c.Block();  // $t6
++          c.Block();  // $t5
++          c.Block();  // $t4
++          c.Block();  // $bad
++          c.LocalGet(L_T);
++          c.I32Const(7);
++          c.I32And();
++          c.I32Const(4);
++          c.I32Sub();
++          c.BrTable({1, 2, 3, 4}, 0);
++          c.End();  // $bad: types 1-3
++          c.Br(5);  // $slow
++          auto runtime_scale = [&] {
++            c.LocalGet(L_F4);
++            if (!load)
++              c.F32DemoteF64();
 +          };
-+          quant(0, L_V);
-+          if (!w)
-+            quant(1, L_V2);
-+          auto storeq = [&] {
-+            for (u32 k = 0; k < (w ? 1u : 2u); k++)
-+            {
-+              const u32 v = k ? L_V2 : L_V;
-+              if (bytes == 1)
-+              {
-+                c.LocalGet(L_HOST);
-+                c.LocalGet(v);
-+                c.I32Store8(k);
-+              }
-+              else
-+              {
-+                c.LocalGet(L_HOST);
-+                c.LocalGet(v);
-+                c.I32Const(8);
-+                c.I32ShrU();
-+                c.I32Store8(2 * k);
-+                c.LocalGet(L_HOST);
-+                c.LocalGet(v);
-+                c.I32Store8(2 * k + 1);
-+              }
-+            }
-+          };
-+          const std::function<void(u32)> gp = [&](u32 extra) {
-+            e.GatherPipeBegin();
-+            storeq();
-+            e.GatherPipeEnd(total, 2 + extra);  // If -> (extra) -> $slow -> $done
-+          };
-+          if (!update && !s_gp_last)
-+            gp(0);  // switched off: the gather-pipe check before the RAM check
-+          e.Translate(total, true, 0, !update && s_gp_last ? &gp : nullptr);
-+          storeq();
++          for (u32 t = 4; t < 8; t++)
++          {
++            c.End();  // $t<t>
++            quantized(t, runtime_scale, 8 - t);
++          }
++          c.End();  // $float
 +        }
 +      }
 +    }
@@ -6302,6 +6397,7 @@ index 0000000000..6d8421173f
 +  s_known_npc = WebGLDebugFlag("DOLPHIN_WASM_JIT_KNOWN_NPC", 1) != 0;
 +  s_nan_inline = WebGLDebugFlag("DOLPHIN_WASM_JIT_NAN_INLINE", 1) != 0;
 +  s_inf_rules = WebGLDebugFlag("DOLPHIN_WASM_JIT_INF_RULES", 1) != 0;
++  s_psq_dyn = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_DYNAMIC", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
 +  s_psq_quant = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_QUANT", 1) != 0;

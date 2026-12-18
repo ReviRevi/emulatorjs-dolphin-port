@@ -445,3 +445,24 @@ the Interpreter's (`956f deca`) with the JIT and AOT, NaN inline on and off;
 per operation, all 22 match. Before these changes, `fmuls`/`fmadds` and the
 infinity cases already differed from the Interpreter in FI/FR. All other
 test checksums unchanged.
+
+## Quantized loads/stores for whatever the GQR holds at run time (2026-12-17)
+
+`psq_l`/`psq_st` (and the update/indexed forms) were compiled for the format
+their GQR held when the block was compiled, behind a guard that sent any
+other format to the Interpreter. The JIT compiles a block when it first
+runs, so it usually saw the game's real settings, but the AOT pass compiles
+the whole program a few seconds after boot, often before the game has set
+its GQRs: their quantized loads and stores then went to the Interpreter on
+every execution (the top exits in Mario Superstar Baseball and Wind Waker).
+
+Now the type and scale are read when the instruction runs: the compile-time
+format first (constants, as before), then any integer type (u8/u16/s8/s16,
+one variant each) with the scale's factor loaded from the same tables the
+constants came from (same arithmetic, so the same results), then float.
+The undefined types 1-3 still go to the Interpreter.
+`DOLPHIN_WASM_JIT_PSQ_DYNAMIC=0` restores the guard.
+
+psqtest (GQR1-7 random integer types/scales every pass): exits to the
+Interpreter 1.76 M -> 0; checksum unchanged with the JIT and AOT. Other
+tests unchanged; colorbars draws.
