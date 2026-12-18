@@ -1,0 +1,151 @@
+#!/usr/bin/env node
+// Regression run: every test DOL listed in test-content/expected.json, with
+// AOT off and on, in headless Chromium (SwiftShader, no GPU needed). Each
+// DOL draws its checksum as 16-bit rows of boxes on screen (rows 300/330,
+// some more); this reads them off screenshots once they're drawn and stable,
+// and compares them with the expected values. Exit code 1 if any differ.
+//
+//   node scripts/regress.mjs [--jobs 2] [--shard 0/4] [--only fpbench,sctest]
+//       [--aot 0,1] [--env DOLPHIN_X=0 ...] [--junit results.xml]
+//       [--shots dir] [--timeout 180] [--dist dist] [--dols dir] [--chrome path]
+//
+// Serves dist/ (the page and the core) and the DOLs itself, with the
+// cross-origin isolation headers threaded cores need. Needs the npm packages
+// playwright and pngjs (the CI worker image has them; locally: npm i).
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { PNG } from 'pngjs';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const opt = { jobs: 1, shard: '0/1', only: '', aot: '0,1', env: [], junit: '', shots: '',
+              timeout: 180, dist: path.join(repo, 'dist'), dols: '', chrome: '' };
+for (let i = 2; i < process.argv.length; i++) {
+  const k = process.argv[i].replace(/^--/, ''), v = process.argv[++i];
+  if (!(k in opt) || v === undefined) { console.error(`unknown or incomplete option: --${k}`); process.exit(2); }
+  if (k === 'env') opt.env.push(v); else opt[k] = v;
+}
+const expected = JSON.parse(fs.readFileSync(path.join(repo, 'test-content', 'expected.json'), 'utf8'));
+delete expected._comment;
+const dolPath = (name) => {
+  const p = opt.dols ? path.join(opt.dols, `${name}.dol`) : path.join(repo, 'test-content', name, `${name}.dol`);
+  if (!fs.existsSync(p)) throw new Error(`no ${p}`);
+  return p;
+};
+const env = Object.fromEntries(opt.env.map((e) => { const [k, v] = e.split('='); return [k, Number(v)]; }));
+for (const k of Object.keys(env)) if (!k.startsWith('DOLPHIN_')) { console.error(`--env ${k}: only DOLPHIN_* switches`); process.exit(2); }
+
+// Cases: (dol, aot) in a fixed order; a shard takes every n-th.
+const only = opt.only ? new Set(opt.only.split(',')) : null;
+const [si, sn] = opt.shard.split('/').map(Number);
+let cases = [];
+for (const name of Object.keys(expected).sort())
+  if (!only || only.has(name))
+    for (const aot of opt.aot.split(',').map(Number)) cases.push({ name, aot });
+cases = cases.filter((_, i) => i % sn === si);
+if (!cases.length) { console.log('no cases in this shard'); process.exit(0); }
+
+// --- server ---
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
+                '.json': 'application/json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const server = http.createServer((req, res) => {
+  const url = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  let file;
+  const m = url.match(/^\/([A-Za-z0-9_-]+)\.dol$/);
+  if (m && m[1] in expected) file = dolPath(m[1]);
+  else {
+    file = path.join(opt.dist, url === '/' ? 'index.html' : url);
+    if (!file.startsWith(path.resolve(opt.dist))) { res.writeHead(403).end(); return; }
+  }
+  fs.readFile(file, (err, data) => {
+    const h = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp',
+                'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'no-store' };
+    if (err) { res.writeHead(404, h).end(); return; }
+    res.writeHead(200, { ...h, 'Content-Type': types[path.extname(file)] || 'application/octet-stream' }).end(data);
+  });
+});
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+// --- reading rows: 16 boxes per row, bit b at x = (8 + 26b + 10) * 1.5 ---
+function readRows(png, rows) {
+  return rows.map((row) => {
+    const y = Math.floor(190 + (row + 12 - 120) * 1.5);
+    let v = 0;
+    for (let b = 0; b < 16; b++) {
+      const x = Math.floor((8 + b * 26 + 10) * 1.5), i = (y * png.width + x) * 4;
+      if (png.data[i] + png.data[i + 1] + png.data[i + 2] > 600) v |= 1 << b;
+    }
+    return v.toString(16).padStart(4, '0');
+  }).join(' ');
+}
+
+const browser = await chromium.launch({
+  headless: true,
+  ...(opt.chrome ? { executablePath: opt.chrome } : {}),
+  args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage',
+         '--autoplay-policy=no-user-gesture-required'],
+});
+
+async function run(c) {
+  const exp = expected[c.name];
+  const rows = [300, 330, ...Object.keys(exp.extra || {}).map(Number)];
+  const want = [exp.rows, ...Object.values(exp.extra || {})].join(' ');
+  const t0 = Date.now();
+  const ctx = await browser.newContext({ viewport: { width: 1000, height: 760 } });
+  const page = await ctx.newPage();
+  const problems = [];
+  page.on('console', (m) => { const t = m.text(); if (/RuntimeError|Aborted|unreachable/i.test(t)) problems.push(t.slice(0, 300)); });
+  page.on('pageerror', (e) => problems.push(`pageerror: ${e.message.slice(0, 300)}`));
+  await page.addInitScript(([e, aot]) => {
+    for (const [k, v] of Object.entries(e)) globalThis[k] = v;
+    globalThis.DOLPHIN_AOT = aot;
+    globalThis.DOLPHIN_AOT_PIN = 1;
+  }, [env, c.aot]);
+  await page.goto(`${base}/?game=${c.name}.dol`);
+  // Drawn and stable: not all zero (nothing drawn yet), the same twice in a row.
+  let got = '', prev = '', shot = null;
+  const zero = rows.map(() => '0000').join(' ');
+  while (Date.now() - t0 < opt.timeout * 1000) {
+    await page.waitForTimeout(3000);
+    shot = await page.screenshot();
+    got = readRows(PNG.sync.read(shot), rows);
+    if (got.slice(0, 9) !== '0000 0000' && got !== zero && got === prev) break;
+    prev = got;
+  }
+  await ctx.close();
+  const secs = (Date.now() - t0) / 1000;
+  const ok = got === want && got === prev;
+  if (!ok && opt.shots && shot) {
+    fs.mkdirSync(opt.shots, { recursive: true });
+    fs.writeFileSync(path.join(opt.shots, `${c.name}-aot${c.aot}.png`), shot);
+  }
+  const why = got !== prev ? `no stable result in ${opt.timeout}s (last read ${got})` : `got ${got}, want ${want}`;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${c.name} aot=${c.aot}: ${got}${ok ? '' : `  (${why})`}  ${secs.toFixed(0)}s`);
+  for (const p of problems.slice(0, 5)) console.log(`       ${p}`);
+  return { ...c, ok, secs, why, problems };
+}
+
+const results = [];
+let next = 0;
+await Promise.all(Array.from({ length: Math.max(1, Number(opt.jobs)) }, async () => {
+  while (next < cases.length) { const c = cases[next++]; results.push(await run(c)); }
+}));
+await browser.close();
+server.close();
+
+if (opt.junit) {
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const fails = results.filter((r) => !r.ok).length;
+  const xml = [`<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuite name="gc-core regression (shard ${opt.shard})" tests="${results.length}" failures="${fails}">`,
+    ...results.map((r) => `  <testcase classname="aot${r.aot}" name="${esc(r.name)}" time="${r.secs.toFixed(1)}">` +
+      (r.ok ? '' : `<failure message="${esc(r.why)}">${esc([r.why, ...r.problems].join('\n'))}</failure>`) + `</testcase>`),
+    `</testsuite>`, ''].join('\n');
+  fs.writeFileSync(opt.junit, xml);
+}
+const failed = results.filter((r) => !r.ok);
+console.log(`${results.length - failed.length}/${results.length} passed`);
+process.exit(failed.length ? 1 : 0);
