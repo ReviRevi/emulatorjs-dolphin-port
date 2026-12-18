@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..5f6cff4cb1
+index 0000000000..4b28ed8c88
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6515 @@
+@@ -0,0 +1,6565 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2502,6 +2502,7 @@ index 0000000000..5f6cff4cb1
 +#include "Core/PowerPC/JitInterface.h"
 +#include "Core/PowerPC/MMU.h"
 +#include "Core/System.h"
++#include "Core/HW/SystemTimers.h"
 +#include "Core/Debugger/BranchWatch.h"
 +#include "Core/PowerPC/CachedInterpreter/WasmEmitter.h"
 +#include "Common/GL/GLUtil.h"
@@ -2818,6 +2819,17 @@ index 0000000000..5f6cff4cb1
 +  case NIOp::Msub: return NI_msub<true>(s, a, x, y).value;
 +  }
 +  return 0.0;
++}
++
++// mftb / mfspr of TL or TU: Interpreter::mfspr's time base read (the
++// current time base, written to TL and TU, then the half asked for), without
++// handing the whole instruction to the Interpreter.
++static Core::System* s_helper_system;
++static u32 WasmJitReadTimeBase(u32 index, u32)
++{
++  Core::System& system = *s_helper_system;
++  system.GetPowerPC().WriteFullTimeBaseValue(system.GetSystemTimers().GetFakeTimeBase());
++  return system.GetPPCState().spr[index];
 +}
 +
 +class Emitter
@@ -4007,6 +4019,7 @@ index 0000000000..5f6cff4cb1
 +static bool s_psq_dyn = true;     // DOLPHIN_WASM_JIT_PSQ_DYNAMIC
 +static bool s_plain_sprs = true;  // DOLPHIN_WASM_JIT_PLAIN_SPRS
 +static bool s_inline_mtmsr = true;  // DOLPHIN_WASM_JIT_INLINE_MTMSR
++static bool s_inline_hid0 = true;   // DOLPHIN_WASM_JIT_INLINE_HID0
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -6237,6 +6250,19 @@ index 0000000000..5f6cff4cb1
 +    c.End();
 +    return true;
 +  }
++  case 371:  // mftb
++  {
++    const u32 index = (inst.TBR >> 5) | ((inst.TBR & 0x1F) << 5);
++    if (!s_exact_helpers || (index != SPR_TL && index != SPR_TU))
++      return false;
++    e.SetGPR(rd, [&] {
++      c.I32ConstU(index);
++      c.I32Const(0);
++      c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitReadTimeBase)));
++      c.CallIndirect(WasmJit::TYPE_I_II);
++    });
++    return true;
++  }
 +  case 339:  // mfspr
 +  case 467:  // mtspr
 +  {
@@ -6270,7 +6296,22 @@ index 0000000000..5f6cff4cb1
 +        return false;
 +      }
 +    };
-+    const bool plain = user || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
++    // The time base (mfspr TL/TU, user mode too): through the helper.
++    if (xo == 339 && s_exact_helpers && (index == SPR_TL || index == SPR_TU))
++    {
++      e.SetGPR(rd, [&] {
++        c.I32ConstU(index);
++        c.I32Const(0);
++        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitReadTimeBase)));
++        c.CallIndirect(WasmJit::TYPE_I_II);
++      });
++      return true;
++    }
++    // HID0: Interpreter::mtspr only logs, except with ICFI set (flash
++    // invalidate the instruction cache, which throws away compiled code): a
++    // value with ICFI goes to the Interpreter, any other is stored.
++    const bool hid0 = xo == 467 && index == SPR_HID0 && s_inline_hid0;
++    const bool plain = user || hid0 || (index >= SPR_GQR0 && index < SPR_GQR0 + 8) ||
 +                       (index >= SPR_SPRG0 && index < SPR_SPRG0 + 4) ||
 +                       (s_plain_sprs && (xo == 339 ? !mf_special(index) : !mt_special(index)));
 +    if (!plain)
@@ -6318,6 +6359,13 @@ index 0000000000..5f6cff4cb1
 +    {
 +      e.PushGPR(rd);
 +      c.LocalSet(L_V);
++      if (hid0)
++      {
++        c.LocalGet(L_V);
++        c.I32Const(1 << 11);  // HID0.ICFI
++        c.I32And();
++        c.BrIf(0);
++      }
 +      e.SetSPR(index, [&] { c.LocalGet(L_V); });
 +      if (index == SPR_XER)
 +      {
@@ -6696,6 +6744,7 @@ index 0000000000..5f6cff4cb1
 +  s_psq_dyn = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_DYNAMIC", 1) != 0;
 +  s_plain_sprs = WebGLDebugFlag("DOLPHIN_WASM_JIT_PLAIN_SPRS", 1) != 0;
 +  s_inline_mtmsr = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_MTMSR", 1) != 0;
++  s_inline_hid0 = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_HID0", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
@@ -6747,6 +6796,7 @@ index 0000000000..5f6cff4cb1
 +
 +  const u32 ppc = static_cast<u32>(reinterpret_cast<uintptr_t>(&m_ppc_state));
 +  s_helper_ppc = &m_ppc_state;
++  s_helper_system = &m_system;
 +  const u32 off_pc = offsetof(PowerPC::PowerPCState, pc);
 +  const u32 off_npc = offsetof(PowerPC::PowerPCState, npc);
 +

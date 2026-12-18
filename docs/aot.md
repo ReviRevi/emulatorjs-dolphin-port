@@ -503,3 +503,14 @@ Test: `test-content/exctest` — 14 paired-single ops on special operands (±0, 
 Also in this commit: the exit report names `mfspr`/`mtspr` exits with the register, e.g. `mtspr 923 (DMAL)`, so the remaining side-effect SPR writes can be told apart.
 
 Measured cost of the exact helpers in generated code size (AOT modules, helpers off → on): fpbench 446,035 → 454,211 bytes (+1.8%), psqtest +0.3%, transbench unchanged.
+
+## HID0 inline; time base reads through a helper
+
+From the exit reports: TP, WW and Fortune Street spend 16–23% of their remaining exits on `mtspr 1008 (HID0)`, and `sc`/`rfi` come with them — the OS's `PPCSync()` system call (sets HID0.ABE and restores it, then `rfi`). `mftb` is 4–16%.
+
+- **mtspr HID0** inline: `Interpreter::mtspr` only logs on a HID0 write, except with ICFI set (flash-invalidate the instruction cache: Dolphin then throws away all compiled code). The compiled code stores the value when ICFI is clear, and hands an ICFI write to the Interpreter (privilege check as for the other SPRs).
+- **mftb / mfspr TL, TU**: `WasmJitReadTimeBase` does `Interpreter::mfspr`'s time-base read (`WriteFullTimeBaseValue(GetFakeTimeBase())`, then the half asked for) from compiled code, instead of a whole-instruction fallback (no register write-back/reload). Same function, same moment, same value.
+
+Switches: `DOLPHIN_WASM_JIT_INLINE_HID0` (default on); the time base helper is under `DOLPHIN_WASM_JIT_EXACT_HELPERS`.
+
+Test: `test-content/sprtest` — PPCSync-style HID0 ABE set/restore, other HID0 bits toggled, an occasional ICFI write, all read back; time base read with mftb and mfspr, both halves, checked monotonic. Interpreter = JIT = AOT, switches on and off: `4580 fba3`. In it, exits go from 1.41M (HID0, TL, TU) to 0. All earlier checksums unchanged.
