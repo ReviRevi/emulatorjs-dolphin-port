@@ -353,3 +353,25 @@ the store itself, with every cached register kept. In the Ordon and Outset
 traces of the 69ffe66 build the callback was 1.3-1.4% of the CPU thread.
 `DOLPHIN_WASM_JIT_INLINE_BROKEN=0` restores the callback. Checksums
 unchanged (fpbench has such blocks: its code went 0.8 -> 0.7 MB).
+
+## Cheaper stores, block exits and register copies (2026-12-17)
+
+Three bit-exact changes to the generated code, each with its own switch:
+
+- **RAM before the gather pipe on stores** (`DOLPHIN_WASM_JIT_GP_LAST=0`
+  for the old order). Every store first tested whether its address was in
+  the GPU FIFO's page (0xCC008000), then whether it was RAM. The FIFO check
+  now runs only on the uncommon path, after the RAM test fails; the two
+  ranges can't overlap. About four operations and a branch less per RAM
+  store. Checked with colorbars.dol, which feeds the GPU through the FIFO.
+- **Known block-exit targets** (`DOLPHIN_WASM_JIT_KNOWN_NPC=0`). After an
+  unconditional `b`/`bl` or a cut-off block, npc is a compile-time
+  constant: pc is set from it without reloading npc, and "same block?" /
+  "inside this function?" are decided while compiling instead of compared
+  at run time. Code 0.7-2% smaller on the test programs.
+- **`mr` (`or rA,rS,rS`) and `and rA,rS,rS`** emit the copy instead of
+  `x | x` / `x & x`.
+
+Looked at and left alone: the float code (every check in it is for
+accuracy: 25-bit multiplier rounding, NaN hand-off, FPSCR.NI), and the
+slow paths' register write-backs (cold code).

@@ -2389,10 +2389,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..ab089437d2
+index 0000000000..35785fe95a
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,5638 @@
+@@ -0,0 +1,5710 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3381,7 +3381,12 @@ index 0000000000..ab089437d2
 +  // access, page-table translation, anything that isn't plain RAM, the data
 +  // cache emulation, or a cache-inhibited store that isn't a full aligned word.
 +  // Mirrors MMU::ReadFromHardware / WriteToHardware for the RAM case.
-+  void Translate(u32 size, bool store, u32 depth)
++  // `uncommon`, if given, is emitted first on the uncommon path (not plain
++  // RAM), with the number of extra blocks it's nested in: the gather-pipe
++  // store, so RAM stores don't pay for its page check (the gather pipe's page
++  // is never in the RAM range).
++  void Translate(u32 size, bool store, u32 depth,
++                 const std::function<void(u32)>* uncommon = nullptr)
 +  {
 +    // Fast path: games keep main RAM at 0x80000000 with the standard cached
 +    // BAT, so an address in [0x80000000, 0x80000000 + RAM size) is just an
@@ -3402,10 +3407,14 @@ index 0000000000..ab089437d2
 +      c.I32Add();
 +      c.LocalSet(L_HOST);
 +      c.Else();
++      if (uncommon)
++        (*uncommon)(1);
 +      TranslateUncommon(size, store, depth + 1);
 +      c.End();
 +      return;
 +    }
++    if (uncommon)
++      (*uncommon)(0);
 +    TranslateUncommon(size, store, depth);
 +  }
 +
@@ -3738,6 +3747,18 @@ index 0000000000..ab089437d2
 +  return v === undefined ? 1 : (+v ? 1 : 0);
 +});
 +static bool s_inline_broken = true;
++// DOLPHIN_WASM_JIT_GP_LAST=0: check for the gather pipe before RAM on stores.
++EM_JS(int, dolphin_wasm_jit_gp_last, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_GP_LAST;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_gp_last = true;
++// DOLPHIN_WASM_JIT_KNOWN_NPC=0: block exits always reload npc and compare.
++EM_JS(int, dolphin_wasm_jit_known_npc, (), {
++  var v = globalThis.DOLPHIN_WASM_JIT_KNOWN_NPC;
++  return v === undefined ? 1 : (+v ? 1 : 0);
++});
++static bool s_known_npc = true;
 +// DOLPHIN_WASM_JIT_PSQ_QUANT=0: psq_l/psq_st with integer GQR types go to the Interpreter.
 +EM_JS(int, dolphin_wasm_jit_psq_quant, (), {
 +  var v = globalThis.DOLPHIN_WASM_JIT_PSQ_QUANT;
@@ -4086,13 +4107,14 @@ index 0000000000..ab089437d2
 +              }
 +            }
 +          };
-+          if (!update)
-+          {
++          const std::function<void(u32)> gp = [&](u32 extra) {
 +            e.GatherPipeBegin();
 +            storeq();
-+            e.GatherPipeEnd(total, 2);  // If -> $slow -> $done
-+          }
-+          e.Translate(total, true, 0);
++            e.GatherPipeEnd(total, 2 + extra);  // If -> (extra) -> $slow -> $done
++          };
++          if (!update && !s_gp_last)
++            gp(0);  // switched off: the gather-pipe check before the RAM check
++          e.Translate(total, true, 0, !update && s_gp_last ? &gp : nullptr);
 +          storeq();
 +        }
 +      }
@@ -4140,8 +4162,7 @@ index 0000000000..ab089437d2
 +        c.LocalSet(L_V2);
 +      }
 +    }
-+    if (store && !update)
-+    {
++    const std::function<void(u32)> gp = [&](u32 extra) {
 +      e.GatherPipeBegin();
 +      u32 bytes = 4;
 +      switch (kind)
@@ -4168,9 +4189,12 @@ index 0000000000..ab089437d2
 +        e.StoreHost(4, L_V);
 +        break;
 +      }
-+      e.GatherPipeEnd(bytes, 2);  // If -> $slow -> $done
-+    }
-+    e.Translate(size, store, 0);
++      e.GatherPipeEnd(bytes, 2 + extra);  // If -> (extra) -> $slow -> $done
++    };
++    const bool gp_store = store && !update;
++    if (gp_store && !s_gp_last)
++      gp(0);
++    e.Translate(size, store, 0, gp_store && s_gp_last ? &gp : nullptr);
 +    switch (kind)
 +    {
 +    case Mem::LFS:
@@ -4983,13 +5007,15 @@ index 0000000000..ab089437d2
 +      c.LocalSet(Local::L_V);
 +    }
 +    const u32 loaded0 = e.loaded, dirty0 = e.dirty;
-+    if (store && !update)
-+    {
++    const std::function<void(u32)> gp = [&](u32 extra) {
 +      e.GatherPipeBegin();
 +      e.StoreHost(size, Local::L_V);
-+      e.GatherPipeEnd(size, 2);  // If -> $slow -> $done
-+    }
-+    e.Translate(size, store, 0);
++      e.GatherPipeEnd(size, 2 + extra);  // If -> (extra) -> $slow -> $done
++    };
++    const bool gp_store = store && !update;
++    if (gp_store && !s_gp_last)
++      gp(0);
++    e.Translate(size, store, 0, gp_store && s_gp_last ? &gp : nullptr);
 +    if (store)
 +    {
 +      e.StoreHost(size, Local::L_V);
@@ -5329,6 +5355,9 @@ index 0000000000..ab089437d2
 +  case 412: // orc
 +  case 444: // or
 +  case 476: // nand
++    // mr rA,rS is or rA,rS,rS (and x,x is x too): just the copy.
++    if ((xo == 444 || xo == 28) && rs == rb)
++      return binop(ra, [&] { e.PushGPR(rs); });
 +    return binop(ra, [&] {
 +      e.PushGPR(rs);
 +      e.PushGPR(rb);
@@ -5896,6 +5925,8 @@ index 0000000000..ab089437d2
 +  s_fpr_defer = dolphin_wasm_jit_fpr_defer() != 0;
 +  s_inline_checkfpu = dolphin_wasm_jit_inline_checkfpu() != 0;
 +  s_inline_broken = dolphin_wasm_jit_inline_broken() != 0;
++  s_gp_last = dolphin_wasm_jit_gp_last() != 0;
++  s_known_npc = dolphin_wasm_jit_known_npc() != 0;
 +  s_psq_quant = dolphin_wasm_jit_psq_quant() != 0;
 +  s_exit_cache_on = dolphin_wasm_jit_exitcache() != 0;
 +  s_ret_cache_on = s_exit_cache_on && dolphin_wasm_jit_retcache() != 0;
@@ -6057,7 +6088,12 @@ index 0000000000..ab089437d2
 +  static const bool aot_calls = WebGLDebugFlag("DOLPHIN_AOT_CALLS", 1) != 0;
 +  auto end_block_inline = [&](const EndBlockOperands<false>& op, u32 loop_depth = 0,
 +                              bool in_branch = false, int kind = 0, u32 ret_pc = 0,
-+                              bool call = false) {
++                              bool call = false, std::optional<u32> known = std::nullopt) {
++    // `known`: npc as a compile-time constant (after an unconditional `b` or
++    // a cut-off block), already in npc. Then pc doesn't need reloading and
++    // where to go is decided here instead of compared at run time.
++    if (!s_known_npc)
++      known.reset();
 +    if (!fn)
 +      emitter.Flush(in_branch);
 +    if (kind == 1 && s_exit_cache_on)
@@ -6089,10 +6125,19 @@ index 0000000000..ab089437d2
 +    // pc = npc (in function mode kept in L_PC too, for the checks below and
 +    // the dispatch at the top)
 +    c.I32ConstU(ppc);
-+    c.I32ConstU(ppc);
-+    c.I32Load(machine.npc);
-+    if (fn)
-+      c.LocalTee(L_PC);
++    if (known)
++    {
++      c.I32ConstU(*known);
++      if (fn)
++        c.LocalTee(L_PC);
++    }
++    else
++    {
++      c.I32ConstU(ppc);
++      c.I32Load(machine.npc);
++      if (fn)
++        c.LocalTee(L_PC);
++    }
 +    c.I32Store(machine.pc);
 +    // downcount -= n
 +    c.I32ConstU(ppc);
@@ -6105,35 +6150,47 @@ index 0000000000..ab089437d2
 +    if (fn)
 +    {
 +      // Back to this block's start with time left: loop right here.
-+      c.LocalGet(L_T);
-+      c.I32Const(0);
-+      c.I32GtS();
-+      c.LocalGet(L_PC);
-+      c.I32ConstU(bp->effectiveAddress);
-+      c.I32Eq();
-+      c.I32And();
-+      c.If();
-+      emitter.FlushUnpinned(true);
-+      emitter.SyncInBranch();
-+      c.Br(loop_depth + 1);
-+      c.End();
++      if (!known || *known == bp->effectiveAddress)
++      {
++        c.LocalGet(L_T);
++        c.I32Const(0);
++        c.I32GtS();
++        if (!known)
++        {
++          c.LocalGet(L_PC);
++          c.I32ConstU(bp->effectiveAddress);
++          c.I32Eq();
++          c.I32And();
++        }
++        c.If();
++        emitter.FlushUnpinned(true);
++        emitter.SyncInBranch();
++        c.Br(loop_depth + 1);
++        c.End();
++      }
 +      // A block of this function with time left: back to its dispatch,
 +      // registers in place.
-+      c.LocalGet(L_T);
-+      c.I32Const(0);
-+      c.I32GtS();
-+      c.LocalGet(L_PC);
-+      c.I32ConstU(fn->lo);
-+      c.I32Sub();
-+      c.I32ConstU(fn->hi - fn->lo);
-+      c.I32LtU();
-+      c.I32And();
-+      c.If();
-+      emitter.FlushUnpinned(true);
-+      emitter.SyncInBranch();
-+      s_aot_jump_sites++;
-+      c.Br(loop_depth + 1 + fn_top_extra);
-+      c.End();
++      if (!known || (*known != bp->effectiveAddress && *known - fn->lo < fn->hi - fn->lo))
++      {
++        c.LocalGet(L_T);
++        c.I32Const(0);
++        c.I32GtS();
++        if (!known)
++        {
++          c.LocalGet(L_PC);
++          c.I32ConstU(fn->lo);
++          c.I32Sub();
++          c.I32ConstU(fn->hi - fn->lo);
++          c.I32LtU();
++          c.I32And();
++        }
++        c.If();
++        emitter.FlushUnpinned(true);
++        emitter.SyncInBranch();
++        s_aot_jump_sites++;
++        c.Br(loop_depth + 1 + fn_top_extra);
++        c.End();
++      }
 +      // Anything else (out of time, a call, a branch out of the function)
 +      // leaves through the function's one shared exit ($leave, after $top):
 +      // here only the registers changed since they were last written back
@@ -6596,10 +6653,17 @@ index 0000000000..ab089437d2
 +    emitter.fdirty &= emitter.floaded;
 +    emitter.MarkPinnedDirty();  // changed on the taken path, perhaps
 +  };
++  // npc known at compile time, set by the entry just handled (an
++  // unconditional `b`, a cut-off block's npc store); only the next entry
++  // (EndBlock) may use it.
++  bool have_known = false;
++  u32 known_npc_val = 0;
 +  while (p < end)
 +  {
 +    const auto cb = *reinterpret_cast<const AnyCallback*>(p);
 +    const u8* payload = p + sizeof(AnyCallback);
++    const bool had_known = have_known;
++    have_known = false;
 +
 +    if (cb == AnyCallbackCast(Interpret<false>) || cb == AnyCallbackCast(Interpret<true>))
 +    {
@@ -6671,6 +6735,11 @@ index 0000000000..ab089437d2
 +        if (!s_wasm_dry)
 +          dolphin_wasm_jit_note_fallback(PPCTables::GetInstructionName(op.inst, op.current_pc));
 +      }
++      if (op.inst.OPCD == 18)  // b/ba/bl/bla: npc = the target, always
++      {
++        have_known = true;
++        known_npc_val = u32(SignExt26(op.inst.LI << 2)) + (op.inst.AA ? 0 : op.current_pc);
++      }
 +      p = payload + sizeof(InterpretOperands);
 +      continue;
 +    }
@@ -6686,7 +6755,8 @@ index 0000000000..ab089437d2
 +      {
 +        end_block_inline(*reinterpret_cast<const EndBlockOperands<false>*>(payload),
 +                         static_cast<u32>(regions.size()), false, exit_kind(prev_inst),
-+                         prev_pc + 4, is_call(prev_inst));
++                         prev_pc + 4, is_call(prev_inst),
++                         had_known ? std::optional<u32>(known_npc_val) : std::nullopt);
 +        p = payload + size;
 +        continue;
 +      }
@@ -6804,6 +6874,8 @@ index 0000000000..ab089437d2
 +      c.I32ConstU(ppc);
 +      c.I32ConstU(op->current_pc);
 +      c.I32Store(machine.npc);
++      have_known = true;
++      known_npc_val = op->current_pc;
 +      p = payload + sizeof(WriteBrokenBlockNPCOperands);
 +      continue;
 +    }
