@@ -708,7 +708,7 @@ index e2a3be8dec..80e44d2752 100644
  #elif defined(__APPLE__)
        CLOCK_UPTIME_RAW;
 diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
-index 5761687b95..2312d11d04 100644
+index 5761687b95..d1f9760c80 100644
 --- a/Source/Core/Core/CMakeLists.txt
 +++ b/Source/Core/Core/CMakeLists.txt
 @@ -519,6 +519,8 @@ add_library(core
@@ -739,6 +739,21 @@ index 5761687b95..2312d11d04 100644
      HW/SI/SI_DeviceGBAEmu.cpp
      HW/SI/SI_DeviceGBAEmu.h
    )
+@@ -825,6 +832,14 @@ if(CMAKE_SYSTEM_NAME MATCHES "OpenBSD")
+   target_link_options(core PUBLIC -Wl,-zwxneeded)
+ endif()
+ 
++# Real Wii Remotes in the browser: the page opens them with WebHID.
++if(EMSCRIPTEN)
++  target_sources(core PRIVATE
++    HW/WiimoteReal/IOWebHID.cpp
++    HW/WiimoteReal/IOWebHID.h
++  )
++endif()
++
+ if(TARGET Hidapi::Hidapi)
+   target_sources(core PRIVATE
+     HW/WiimoteReal/IOhidapi.cpp
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
 index 4f70022221..749e790016 100644
 --- a/Source/Core/Core/Core.cpp
@@ -2044,6 +2059,378 @@ index 0000000000..8f22f0af81
 +  int m_linked_frames = 0;
 +};
 +}  // namespace HW::GBA
+diff --git a/Source/Core/Core/HW/WiimoteReal/IOWebHID.cpp b/Source/Core/Core/HW/WiimoteReal/IOWebHID.cpp
+new file mode 100644
+index 0000000000..1a3b5a1116
+--- /dev/null
++++ b/Source/Core/Core/HW/WiimoteReal/IOWebHID.cpp
+@@ -0,0 +1,207 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Real Wii Remotes through WebHID: see IOWebHID.h.
++
++#ifdef __EMSCRIPTEN__
++
++#include "Core/HW/WiimoteReal/IOWebHID.h"
++
++#include <algorithm>
++#include <climits>
++#include <cstring>
++#include <mutex>
++
++#include <emscripten/emscripten.h>
++#include <emscripten/threading.h>
++#include <fmt/format.h>
++
++#include "Common/Logging/Log.h"
++#include "Core/HW/WiimoteCommon/WiimoteConstants.h"
++
++namespace WiimoteReal
++{
++namespace WebHID
++{
++// Static storage: inside the memory the module starts with, so the page's
++// views on it stay valid when the memory grows.
++static Mailbox s_mailbox;
++
++Mailbox& GetMailbox()
++{
++  static std::once_flag once;
++  std::call_once(once, [] {
++    s_mailbox.version = VERSION;
++    s_mailbox.slots = SLOTS;
++    s_mailbox.ring = RING;
++    s_mailbox.entry = ENTRY;
++    s_mailbox.slot_size = sizeof(Slot);
++    // Last: the page treats the mailbox as ready once it sees the magic.
++    std::atomic_thread_fence(std::memory_order_release);
++    s_mailbox.magic = MAGIC;
++  });
++  return s_mailbox;
++}
++}  // namespace WebHID
++
++using namespace WebHID;
++using namespace WiimoteCommon;
++
++WiimoteWebHID::WiimoteWebHID(u32 slot, u32 gen) : Wiimote(), m_slot(slot), m_gen(gen)
++{
++  // Nothing to tear down at the HID level when Dolphin lets go of it: the
++  // page keeps the device open, and a button press is all it takes.
++  m_really_disconnect = false;
++}
++
++WiimoteWebHID::~WiimoteWebHID()
++{
++  Shutdown();
++  S().claimed.store(0);
++}
++
++std::string WiimoteWebHID::IdFor(u32 slot, u32 gen)
++{
++  return fmt::format("WebHID {} ({})", slot + 1, gen);
++}
++
++std::string WiimoteWebHID::GetId() const
++{
++  return IdFor(m_slot, m_gen);
++}
++
++int WiimoteWebHID::SlotFromId(const std::string& id)
++{
++  unsigned slot = 0, gen = 0;
++  if (std::sscanf(id.c_str(), "WebHID %u (%u)", &slot, &gen) != 2 || slot < 1 || slot > SLOTS)
++    return -1;
++  return static_cast<int>(slot - 1);
++}
++
++Slot& WiimoteWebHID::S() const
++{
++  return GetMailbox().slot[m_slot];
++}
++
++bool WiimoteWebHID::Alive() const
++{
++  const Slot& s = S();
++  return s.state.load(std::memory_order_acquire) == 1 &&
++         s.gen.load(std::memory_order_acquire) == m_gen;
++}
++
++bool WiimoteWebHID::ConnectInternal()
++{
++  if (!Alive())
++    return false;
++  Slot& s = S();
++  // Reports from before Dolphin took the remote: not for it.
++  s.in_tail.store(s.in_head.load(std::memory_order_acquire), std::memory_order_release);
++  s.claimed.store(1);
++  m_connected = true;
++  NOTICE_LOG_FMT(WIIMOTE, "WebHID: Wii Remote in slot {} (product {:04x}) connected", m_slot + 1,
++                 s.product.load());
++  return true;
++}
++
++void WiimoteWebHID::DisconnectInternal()
++{
++  m_connected = false;
++  S().claimed.store(0);
++}
++
++bool WiimoteWebHID::IsConnected() const
++{
++  return m_connected && Alive();
++}
++
++void WiimoteWebHID::IOWakeup()
++{
++  // Wake a reader blocked in IORead: it finds no report and returns.
++  emscripten_futex_wake(&S().in_head, INT_MAX);
++}
++
++int WiimoteWebHID::IORead(u8* buf)
++{
++  Slot& s = S();
++  const u32 tail = s.in_tail.load(std::memory_order_relaxed);
++  u32 head = s.in_head.load(std::memory_order_acquire);
++  if (head == tail)
++  {
++    if (!Alive())
++      return 0;  // the remote is gone: Dolphin disconnects it
++    // Wait for the page (Atomics.notify on in_head), as long as hidapi's backend does.
++    emscripten_futex_wait(&s.in_head, head, 200.0);
++    head = s.in_head.load(std::memory_order_acquire);
++    if (head == tail)
++      return Alive() ? -1 : 0;
++  }
++  const u8* e = s.in[tail % RING];
++  const u32 len = std::min<u32>(e[0], std::min<u32>(ENTRY - 1, MAX_PAYLOAD - 1));
++  buf[0] = WR_SET_REPORT | BT_INPUT;
++  std::memcpy(buf + 1, e + 1, len);
++  s.in_tail.store(tail + 1, std::memory_order_release);
++  return static_cast<int>(len) + 1;
++}
++
++int WiimoteWebHID::IOWrite(const u8* buf, size_t len)
++{
++  if (len < 2 || !Alive())
++    return 0;
++  Slot& s = S();
++  const u32 n = static_cast<u32>(std::min<size_t>(len - 1, ENTRY - 1));  // report id + data
++  const u32 head = s.out_head.load(std::memory_order_relaxed);
++  if (head - s.out_tail.load(std::memory_order_acquire) >= RING)
++  {
++    // The page has stopped sending (gone or hung): a write error.
++    WARN_LOG_FMT(WIIMOTE, "WebHID: slot {} output full", m_slot + 1);
++    return 0;
++  }
++  u8* e = s.out[head % RING];
++  e[0] = static_cast<u8>(n);
++  std::memcpy(e + 1, buf + 1, n);
++  s.out_head.store(head + 1, std::memory_order_release);
++  emscripten_futex_wake(&s.out_head, INT_MAX);
++  return static_cast<int>(len);
++}
++
++auto WiimoteScannerWebHID::FindAttachedWiimotes() -> FindResults
++{
++  FindResults results;
++  Mailbox& m = GetMailbox();
++  for (u32 i = 0; i < SLOTS; i++)
++  {
++    Slot& s = m.slot[i];
++    if (s.state.load(std::memory_order_acquire) != 1)
++      continue;
++    const u32 gen = s.gen.load(std::memory_order_acquire);
++    if (!IsNewWiimote(WiimoteWebHID::IdFor(i, gen)))
++      continue;
++    auto wiimote = std::make_unique<WiimoteWebHID>(i, gen);
++    if (!wiimote->ConnectInternal())
++      continue;
++    results.wii_remotes.emplace_back(std::move(wiimote));
++  }
++  return results;
++}
++}  // namespace WiimoteReal
++
++// For the page: where the mailbox is, and which mailbox slot (remote) a
++// player has (-1: none connected).
++extern "C" EMSCRIPTEN_KEEPALIVE u32 dolphin_webhid_mailbox()
++{
++  return static_cast<u32>(reinterpret_cast<uintptr_t>(&WiimoteReal::WebHID::GetMailbox()));
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_webhid_player_slot(int player)
++{
++  if (player < 0 || player >= static_cast<int>(MAX_WIIMOTES))
++    return -1;
++  std::lock_guard lk(WiimoteReal::g_wiimotes_mutex);
++  const auto& w = WiimoteReal::g_wiimotes[player];
++  if (!w || !w->IsConnected())
++    return -1;
++  return WiimoteReal::WiimoteWebHID::SlotFromId(w->GetId());
++}
++
++#endif  // __EMSCRIPTEN__
+diff --git a/Source/Core/Core/HW/WiimoteReal/IOWebHID.h b/Source/Core/Core/HW/WiimoteReal/IOWebHID.h
+new file mode 100644
+index 0000000000..3fd8452781
+--- /dev/null
++++ b/Source/Core/Core/HW/WiimoteReal/IOWebHID.h
+@@ -0,0 +1,133 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Real Wii Remotes in the browser build, through WebHID.
++//
++// The page (jlWiimote in the website's public/emu/player.html) owns the HID
++// devices: it opens Wii Remotes the player allowed (navigator.hid), and moves
++// their reports through a mailbox in this module's memory, which both sides
++// see (the wasm memory is a SharedArrayBuffer). Per remote, two rings of
++// reports: input (page -> core) and output (core -> page). Each side owns its
++// own counters and wakes the other with Atomics.notify / futex wake on them.
++// No call crosses between JavaScript and C++ for a report, so it works the
++// same whether the page's side runs on the main thread or in a worker.
++//
++// A report in a ring entry: [length][report id][data ...], length = 1 + data
++// bytes (the report id included). The core's Wiimote code works with the
++// HID transaction header in front (0xA1 input, 0xA2 output, as hidapi's
++// backend makes them): added on read, dropped on write.
++//
++// Layout (all little-endian u32 words; the page checks magic and version):
++//   Mailbox: magic 'WHID', version, slots, ring, entry, slot size, 2 spare,
++//   then `slots` Slots:
++//     +0  state     page: 1 while a remote is open in this slot, else 0
++//     +4  gen       page: bumped for every new remote put in the slot
++//     +8  in_head   page: input reports written
++//     +12 in_tail   core: input reports read
++//     +16 out_head  core: output reports written
++//     +20 out_tail  page: output reports sent
++//     +24 product   page: the remote's USB product id (0x0306, 0x0330)
++//     +28 claimed   core: 1 while Dolphin uses the remote
++//     +32 input ring (ring x entry bytes), then the output ring.
++
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++#include <atomic>
++#include <string>
++
++#include "Common/CommonTypes.h"
++#include "Core/HW/WiimoteReal/WiimoteReal.h"
++
++namespace WiimoteReal
++{
++namespace WebHID
++{
++constexpr u32 MAGIC = 0x44494857;  // "WHID"
++constexpr u32 VERSION = 1;
++constexpr u32 SLOTS = 4;
++constexpr u32 RING = 64;   // reports per direction
++constexpr u32 ENTRY = 32;  // bytes per report entry
++
++struct alignas(16) Slot
++{
++  std::atomic<u32> state;
++  std::atomic<u32> gen;
++  std::atomic<u32> in_head;
++  std::atomic<u32> in_tail;
++  std::atomic<u32> out_head;
++  std::atomic<u32> out_tail;
++  std::atomic<u32> product;
++  std::atomic<u32> claimed;
++  u8 in[RING][ENTRY];
++  u8 out[RING][ENTRY];
++};
++
++struct alignas(16) Mailbox
++{
++  u32 magic;
++  u32 version;
++  u32 slots;
++  u32 ring;
++  u32 entry;
++  u32 slot_size;
++  u32 spare[2];
++  Slot slot[SLOTS];
++};
++
++Mailbox& GetMailbox();
++}  // namespace WebHID
++
++class WiimoteScannerWebHID;
++
++class WiimoteWebHID final : public Wiimote
++{
++  friend WiimoteScannerWebHID;
++
++public:
++  WiimoteWebHID(u32 slot, u32 gen);
++  ~WiimoteWebHID() override;
++
++  std::string GetId() const override;
++  static std::string IdFor(u32 slot, u32 gen);
++  // The mailbox slot of a remote Dolphin has, from its id (-1: not one of these).
++  static int SlotFromId(const std::string& id);
++
++protected:
++  bool ConnectInternal() override;
++  void DisconnectInternal() override;
++  bool IsConnected() const override;
++  void IOWakeup() override;
++  int IORead(u8* buf) override;
++  int IOWrite(u8 const* buf, size_t len) override;
++
++private:
++  WebHID::Slot& S() const;
++  // The page still has the remote this object was made for.
++  bool Alive() const;
++
++  u32 m_slot;
++  u32 m_gen;
++  std::atomic<bool> m_connected{false};
++};
++
++class WiimoteScannerWebHID final : public WiimoteScannerBackend
++{
++public:
++  WiimoteScannerWebHID() = default;
++  ~WiimoteScannerWebHID() override = default;
++
++  FindResults FindAttachedWiimotes() override;
++
++  void Update() override {}
++  void RequestStopSearching() override {}
++};
++}  // namespace WiimoteReal
++
++#else
++#include "Core/HW/WiimoteReal/IODummy.h"
++namespace WiimoteReal
++{
++using WiimoteScannerWebHID = WiimoteScannerDummy;
++}
++#endif
+diff --git a/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp b/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp
+index 1c0529c887..511a683490 100644
+--- a/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp
++++ b/Source/Core/Core/HW/WiimoteReal/WiimoteReal.cpp
+@@ -23,6 +23,7 @@
+ #include "Core/HW/WiimoteCommon/WiimoteHid.h"
+ #include "Core/HW/WiimoteReal/IOAndroid.h"
+ #include "Core/HW/WiimoteReal/IOLinux.h"
++#include "Core/HW/WiimoteReal/IOWebHID.h"
+ #include "Core/HW/WiimoteReal/IOWin.h"
+ #include "Core/HW/WiimoteReal/IOhidapi.h"
+ #include "Core/System.h"
+@@ -670,6 +671,7 @@ void WiimoteScanner::ThreadFunc()
+     m_backends.emplace_back(std::make_unique<WiimoteScannerAndroid>());
+     m_backends.emplace_back(std::make_unique<WiimoteScannerWindows>());
+     m_backends.emplace_back(std::make_unique<WiimoteScannerHidapi>());
++    m_backends.emplace_back(std::make_unique<WiimoteScannerWebHID>());
+   }
+ 
+   while (m_scan_thread_running.IsSet())
 diff --git a/Source/Core/Core/IOS/Network/Socket.h b/Source/Core/Core/IOS/Network/Socket.h
 index e0880c6a76..fbafe8b781 100644
 --- a/Source/Core/Core/IOS/Network/Socket.h
@@ -11088,7 +11475,7 @@ index 56b35c4312..cf40c73e54 100644
  void Host_Message(HostMessageID id)
  {
 diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
-index 4ced7bf525..f052981ee5 100644
+index 4ced7bf525..e01966cbcc 100644
 --- a/Source/Core/DolphinLibretro/Input.cpp
 +++ b/Source/Core/DolphinLibretro/Input.cpp
 @@ -19,6 +19,7 @@
@@ -11108,7 +11495,16 @@ index 4ced7bf525..f052981ee5 100644
  
  /// The same remote with the dongle taken off, so everything downstream stays
  /// written against the five original ids.
-@@ -233,19 +236,26 @@ static struct retro_input_descriptor descWiimoteSideways[] = {
+@@ -112,6 +115,8 @@ static struct retro_rumble_interface rumble{};
+ static unsigned input_types[8];
+ // What the frontend set for each port, before the Wiimote device option replaces it.
+ static unsigned frontend_types[8];
++// Players the page put a real Wii Remote on (dolphin_wiimote_set_real), whatever the frontend set.
++static bool real_wiimote[4];
+ static bool g_init_wiimotes = false;
+ static bool s_sensor_init_pending = false;
+ static bool sensor_enabled[NUM_CONTROLLERS_FOR_SENSORS][SENSOR_COUNT] = {};
+@@ -233,19 +238,26 @@ static struct retro_input_descriptor descWiimoteSideways[] = {
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP, "Up"},
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down"},
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right"},
@@ -11140,7 +11536,7 @@ index 4ced7bf525..f052981ee5 100644
      {0},
  };
  
-@@ -573,6 +583,9 @@ void InitStage2()
+@@ -573,6 +585,9 @@ void InitStage2()
  {
    static const struct retro_controller_description gcpad_desc[] = {
        {"GameCube Controller", RETRO_DEVICE_JOYPAD},
@@ -11150,7 +11546,7 @@ index 4ced7bf525..f052981ee5 100644
    };
  
    if (Core::System::GetInstance().IsWii() && !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
-@@ -1218,6 +1231,98 @@ void retro_set_input_state(retro_input_state_t cb)
+@@ -1218,6 +1233,98 @@ void retro_set_input_state(retro_input_state_t cb)
    Libretro::Input::input_cb = cb;
  }
  
@@ -11249,7 +11645,7 @@ index 4ced7bf525..f052981ee5 100644
  /// The device the Wiimote device option puts on a Wii port, or the frontend's
  /// choice when the option leaves it to each port.
  static unsigned wii_port_device(unsigned device, bool altGCPorts)
-@@ -1240,6 +1345,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
+@@ -1240,6 +1347,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
    const std::string choice =
        Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::DEFAULT_DEVICE);
  
@@ -11262,7 +11658,7 @@ index 4ced7bf525..f052981ee5 100644
    for (const auto& [name, id] : devices)
    {
      // With the alternative GC ports, GameCube controllers have ports 5-8 to themselves.
-@@ -1259,6 +1370,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
+@@ -1259,9 +1372,14 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
      return;
  
    Libretro::Input::frontend_types[port] = device;
@@ -11271,7 +11667,13 @@ index 4ced7bf525..f052981ee5 100644
    if (system.IsWii() && port < 4 && device != RETRO_DEVICE_NONE &&
        !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
      device = wii_port_device(device, altGCPorts);
-@@ -1479,6 +1592,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
++  if (system.IsWii() && port < 4 && Libretro::Input::real_wiimote[port] &&
++      !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
++    device = RETRO_DEVICE_REAL_WIIMOTE;
+ 
+   Libretro::Input::input_types[port] = device;
+   auto& si = Core::System::GetInstance().GetSerialInterface();
+@@ -1479,6 +1597,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
  
    Core::System& system = Core::System::GetInstance();
  
@@ -11308,7 +11710,7 @@ index 4ced7bf525..f052981ee5 100644
    Config::SetBaseOrCurrent(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port),
      system.IsTriforce() ? SerialInterface::SIDEVICE_AM_BASEBOARD : SerialInterface::SIDEVICE_GC_CONTROLLER);
    si.ChangeDevice(Config::Get(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port)), port > 3 ? port - 4 : port);
-@@ -1517,16 +1660,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1517,16 +1665,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
    gcMainStick->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
    gcCStick->SetControlExpression(0, "`" + devAnalog + ":Y1-`");     // Up
    gcCStick->SetControlExpression(1, "`" + devAnalog + ":Y1+`");     // Down
@@ -11337,7 +11739,7 @@ index 4ced7bf525..f052981ee5 100644
    gcTriggers->SetControlExpression(2,
                                     "`" + devAnalog + ":Trigger0+`|L3");  // L-trigger Soft Press
    gcTriggers->SetControlExpression(3,
-@@ -1754,10 +1903,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1754,10 +1908,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
        }
        else
        {
@@ -11358,7 +11760,7 @@ index 4ced7bf525..f052981ee5 100644
        }
  
        if (dsu_enabled)
-@@ -1854,20 +2009,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1854,20 +2014,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
            if (wmAccelOff) wmAccelOff->SetControlExpression(i, "");
            if (wmGyroOff) wmGyroOff->SetControlExpression(i, "");
          }
@@ -11410,7 +11812,7 @@ index 4ced7bf525..f052981ee5 100644
  
      f.irModifier = true;
      f.swingModifier = true;
-@@ -1877,9 +2055,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1877,9 +2060,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
      f.irPassthrough = true;
      Libretro::Input::UpdateWiimoteMappings(f, port, device);
  
@@ -11425,6 +11827,34 @@ index 4ced7bf525..f052981ee5 100644
    }
  
    ControllerEmu::ControlGroup* wmOptions = wm->GetWiimoteGroup(WiimoteGroup::Options);
+@@ -1982,3 +2167,27 @@ void poll_microphone()
+     }
+   }
+ }
++
++#ifdef __EMSCRIPTEN__
++#include <emscripten/emscripten.h>
++
++// For the page (jlWiimote in the website's player.html): put a real Wii
++// Remote on a player (Dolphin's "Real Wii Remote" source; the remotes come
++// from the WebHID mailbox, IOWebHID), or give the player back what the
++// frontend set. Wii games only.
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_wiimote_set_real(int port, int on)
++{
++  if (port < 0 || port > 3 || !Core::System::GetInstance().IsWii())
++    return;
++  Libretro::Input::real_wiimote[port] = on != 0;
++  retro_set_controller_port_device(port, Libretro::Input::frontend_types[port]);
++}
++
++// 1 if the player has the real Wii Remote source, 0 if not, -1 not a Wii game.
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_wiimote_real_is(int port)
++{
++  if (port < 0 || port > 3 || !Core::System::GetInstance().IsWii())
++    return -1;
++  return Config::Get(Config::GetInfoForWiimoteSource(port)) == WiimoteSource::Real ? 1 : 0;
++}
++#endif
 diff --git a/Source/Core/DolphinLibretro/Input.h b/Source/Core/DolphinLibretro/Input.h
 index ec40f3c8ba..32ef69c744 100644
 --- a/Source/Core/DolphinLibretro/Input.h

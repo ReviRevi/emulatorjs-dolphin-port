@@ -55,7 +55,7 @@ Most changes reuse paths the libretro fork already has for Switch 2 / webOS (no 
   `Thread.cpp` (no `pthread_setname_np`), `MemoryUtil.cpp` (no `sysinfo`).
 - **libusb, hidapi**: not built for Emscripten (top-level `CMakeLists.txt`, `NOT EMSCRIPTEN`;
   docs/aot.md). libusb's null backend left its event thread spinning a core on Wii games;
-  real Wii Remotes are planned through WebHID instead (not libusb/hidapi).
+  real Wii Remotes go through WebHID instead (`IOWebHID`, "Real Wii Remotes through WebHID").
 - **zlib-ng**: configure with `-DWITH_OPTIM=OFF` (Emscripten's toolchain reports x86).
 - **SFML**: treat Emscripten as Linux (`patches/dolphin-sfml.patch`).
 
@@ -1016,14 +1016,14 @@ layer in Video.cpp when the WebGPU backend is chosen (not for WebGL).
   shake on RT or RB, D-pad also on the left stick, tilt = right stick while
   LT is held (the right stick otherwise still aims the pointer). Was 1 on the
   bottom, 2 on the right, tilt on the left stick.
-- **GameCube camera stick left/right** (`dolphin_gc_camera_x`: auto / normal /
-  inverted): Automatic swaps it for The Wind Waker (GZL) and Twilight Princess
-  GC (GZ2), whose camera turns the other way to modern games; never
-  automatically where the C-stick isn't a camera (Smash).
+- **GameCube camera stick left/right** (`dolphin_gc_camera_x`: normal /
+  inverted, default normal). It used to have an "auto" default that swapped it
+  for The Wind Waker and Twilight Princess GC; that swapped it where players
+  didn't want it, so it's now only ever the player's choice (2026-12-18).
 - Ports set before the game ID is known are redone once it is
   (`Libretro::Input::OnGameIdKnown`, from ApplySpeedOverrides).
-- Not done: real Wii Remotes in the browser (no Bluetooth/HID backend in the
-  wasm build; would need WebHID), and requiring one for motion games.
+- Real Wii Remotes in the browser: WebHID (see "Real Wii Remotes through
+  WebHID" below). Not done: requiring one for motion games.
 - Untested on the real games here (no discs): DOLs (game ID "ID-<name>") boot
   and pass the checksums through the new paths.
 
@@ -1627,3 +1627,48 @@ The host decides (netplay.js "Connection quality"; defaults overridable with
   3 s later, guest leaves, its reconnect request ignored). The ping round trip
   includes the host page's main thread (busy with Dolphin's GPU work): ~40 ms
   locally here, well inside the 150 ms limit.
+
+## Real Wii Remotes through WebHID (branch webhid, 2026-12-18)
+
+Wii games can be played with real Wii Remotes in Chrome and Edge on a computer.
+The browser has no Bluetooth for this, but a Wii Remote paired with the computer
+is a HID device, and WebHID reaches it.
+
+- **Core: `Core/HW/WiimoteReal/IOWebHID.{h,cpp}`**, a scanner backend like
+  Android's (registered with the others in `WiimoteReal.cpp`, built only for
+  Emscripten). The emulator page opens the remotes and moves their reports
+  through a mailbox in the core's memory: 4 slots, each with a 64-report input
+  ring (page → core) and output ring (core → page), counters the two sides own,
+  and futex / `Atomics.notify` wake-ups on them, so no call crosses between
+  JavaScript and C++ per report. `IORead` waits on the input counter for up to
+  200 ms like hidapi's backend, and adds the 0xA1 header; `IOWrite` drops 0xA2.
+  A slot's `state` and `gen` (bumped per remote) let a `WiimoteWebHID` notice
+  its remote is gone (`IORead` returns 0, Dolphin disconnects it).
+  `FindAttachedWiimotes` returns slots with an unclaimed remote; it runs even
+  without "continuous scanning", once a player's source is Real.
+- **Exports:** `dolphin_webhid_mailbox()` (its address; static storage, so it
+  stays put when memory grows), `dolphin_webhid_player_slot(player)` (which
+  slot a player's remote is in, -1 none), `dolphin_wiimote_set_real(player, on)`
+  (Input.cpp: the player plays with a real remote whatever the frontend set
+  for the port; off gives back the frontend's device),
+  `dolphin_wiimote_real_is(player)` (1 / 0, -1 not a Wii game).
+- **Page (website `public/emu/player.html`, `jlWiimote`):** opens the allowed
+  remotes (a status request first: Windows lists remotes it can no longer
+  reach, which open but fail the first write), puts each in a free slot, sends
+  the core's output reports in order (`Atomics.waitAsync` on the output
+  counter), and tells the arcade page when a remote comes or goes. Runs in a
+  dedicated worker where the browser has WebHID in workers, on the page
+  otherwise. The arcade page's Wiimotes panel (`src/gcWiimote.js`) chooses the
+  remote (`requestDevice`, needs the click) and which players use one;
+  the iframe needs `allow="hid"`.
+- **Windows:** once a remote turns off, Windows doesn't let anything reach it
+  again until it's paired again (desktop Dolphin re-enables its HID service on
+  every scan; a browser can't). The panel shows the re-pair steps when a remote
+  drops out; a small tray helper is the planned way around it.
+- **Test:** `scripts/wiimote-test.mjs --dist <website dist> --dol mem2test.dol`
+  runs the website's emulator page with a pretend remote (`jlWiimoteFakeHid`):
+  opened, nothing sent until a player wants it, player 1 gets it (LED 1),
+  reports flow both ways, unplugged → "lost" and Dolphin lets go, plugged
+  back → player 1 again, player back on the controller. All pass with
+  mem2test (Wii mode); a Wii DOL has no Bluetooth stack, so what the game does
+  with the remote is for the real-remote test.
