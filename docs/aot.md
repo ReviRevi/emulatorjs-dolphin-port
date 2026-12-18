@@ -524,3 +524,7 @@ From the exit reports: Fortune Street spends 8% of its exits (1.33M) on `mtspr 9
 Switch: `DOLPHIN_WASM_JIT_INLINE_DMAL` (default on; also needs `DOLPHIN_WASM_JIT_EXACT_HELPERS`).
 
 Test: `test-content/dmatest` — 3000 random DMAs RAM → locked cache (1–127 blocks and 0 = 128), every word read back and changed in the locked cache, then locked cache → RAM with the 8 words after checked untouched; DMA_T polled as games do, DMAL/DMAU read back. JIT with the fallback (300beb9) = this commit, AOT on and off: `de71 abd7`. In it, DMAL exits go 660k → 0. All earlier checksums unchanged.
+
+## WebGPU: EFB depth peeks through a color texture
+
+Not a JIT change; found in Super Mario Sunshine's console (its game INI turns CPU EFB access on): at 1x internal resolution every EFB depth peek copied a 64×64 tile straight out of the Depth32Float EFB with `copyTextureToBuffer`, which WebGPU refuses for depth formats ("the entire subresource must be copied"), so the command buffer, and with it the frame's other work in that submit, was dropped. The backend claimed `bSupportsPartialDepthCopies`; it now says false, so Dolphin draws the tile into its R32F EFB cache texture first and copies that (the path D3D takes, and the one WebGPU already took above 1x).
