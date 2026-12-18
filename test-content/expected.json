@@ -14,5 +14,6 @@
   "sprtest": { "rows": "4580 fba3" },
   "dmatest": { "rows": "de71 abd7" },
   "sctest": { "rows": "081d 79c6", "extra": { "360": "00c3", "390": "04f7" } },
-  "memtest": { "rows": "cfc6 320f", "extra": { "200": "9f6e", "230": "2311", "260": "a51f" } }
+  "memtest": { "rows": "cfc6 320f", "extra": { "200": "9f6e", "230": "2311", "260": "a51f" } },
+  "rfitest": { "rows": "b399 0962" }
 }

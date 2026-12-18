@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..a2c121bb12
+index 0000000000..7d3f7144c5
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6956 @@
+@@ -0,0 +1,7032 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2833,6 +2833,16 @@ index 0000000000..a2c121bb12
 +  system.GetPowerPC().WriteFullTimeBaseValue(system.GetSystemTimers().GetFakeTimeBase());
 +  return system.GetPPCState().spr[index];
 +}
++
++// After an inline rfi changed IR/DR (or with a page table update due):
++// PowerPCManager::MSRUpdated, as Interpreter::rfi calls it.
++static u32 WasmJitMSRUpdated(u32, u32)
++{
++  s_helper_system->GetPowerPC().MSRUpdated();
++  return 0;
++}
++// DOLPHIN_WASM_JIT_INLINE_RFI
++static bool s_inline_rfi = true;
 +
 +// A load/store's slow path without the Interpreter: the MMU access its
 +// lbz/lhz/lwz/stb/sth/stw does (m_mmu.Read<T>(EA) / Write<T>(rS, EA)); the
@@ -5656,6 +5666,71 @@ index 0000000000..a2c121bb12
 +    }
 +  }
 +
++  // ---- rfi (Interpreter_Branch.cpp): MSR's 0x87C0FFFF bits from SRR1, bit
++  // 18 cleared, npc = SRR0, MSRUpdated(). Inline in supervisor mode (user
++  // mode: the Interpreter raises the program exception). MSRUpdated only
++  // does something when IR or DR changes (feature flags, membase) or a page
++  // table update is due under DR: then the helper runs it. The block ends
++  // here either way (the analyzer ends it at rfi). ----
++  if (inst.OPCD == 19 && inst.SUBOP10 == 50 && s_inline_rfi)
++  {
++    const u32 off_pt = static_cast<u32>(offsetof(PowerPC::PowerPCState, pagetable_update_pending));
++    c.Block();
++    c.Block();
++    c.I32ConstU(e.m.ppc);
++    c.I32Load(e.m.msr);
++    c.LocalTee(Local::L_T);
++    c.I32Const(1 << 14);  // MSR.PR
++    c.I32And();
++    c.BrIf(0);
++    // new MSR = ((MSR & ~0x87C0FFFF) | (SRR1 & 0x87C0FFFF)) & 0xFFFBFFFF
++    c.LocalGet(Local::L_T);
++    c.I32ConstU(~0x87C0FFFFu);
++    c.I32And();
++    e.PushSPR(SPR_SRR1);
++    c.I32ConstU(0x87C0FFFFu);
++    c.I32And();
++    c.I32Or();
++    c.I32ConstU(0xFFFBFFFFu);
++    c.I32And();
++    c.LocalSet(Local::L_V);
++    c.I32ConstU(e.m.ppc);
++    c.LocalGet(Local::L_V);
++    c.I32Store(e.m.msr);
++    e.PushSPR(SPR_SRR0);
++    c.LocalSet(Local::L_V2);
++    e.SetNPC(Local::L_V2);
++    // MSRUpdated when it matters: IR/DR changed, or DR with a page table update due
++    c.LocalGet(Local::L_V);
++    c.LocalGet(Local::L_T);
++    c.I32Xor();
++    c.I32Const(0x30);  // IR, DR
++    c.I32And();
++    c.LocalGet(Local::L_V);
++    c.I32Const(0x10);  // DR
++    c.I32And();
++    c.I32Const(0);
++    c.I32Ne();
++    c.I32ConstU(e.m.ppc);
++    c.I32Load8U(off_pt);
++    c.I32And();
++    c.I32Or();
++    c.If();
++    c.I32Const(0);
++    c.I32Const(0);
++    c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitMSRUpdated)));
++    c.CallIndirect(WasmJit::TYPE_I_II);
++    c.Drop();
++    c.End();
++    c.Br(1);
++    c.End();
++    if (!e.FlushFor(inst))
++      e.Flush(true);
++    fallback();
++    c.End();
++    return true;
++  }
++
 +  // ---- CR logic (Interpreter_SystemRegisters.cpp) ----
 +  if (inst.OPCD == 19 && Enabled(GROUP_CR))
 +  {
@@ -6991,6 +7066,7 @@ index 0000000000..a2c121bb12
 +  s_direct_slow = WebGLDebugFlag("DOLPHIN_WASM_JIT_DIRECT_SLOW", 1) != 0;
 +  s_gp_update = WebGLDebugFlag("DOLPHIN_WASM_JIT_GP_UPDATE", 1) != 0;
 +  s_single_denormal = WebGLDebugFlag("DOLPHIN_WASM_JIT_SINGLE_DENORMAL", 1) != 0;
++  s_inline_rfi = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_RFI", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;

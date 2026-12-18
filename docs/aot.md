@@ -571,3 +571,18 @@ From the exit reports with addresses: nearly every remaining load/store slow pat
 Switches (default on): `DOLPHIN_WASM_JIT_DIRECT_SLOW`, `DOLPHIN_WASM_JIT_GP_UPDATE`, `DOLPHIN_WASM_JIT_SINGLE_DENORMAL`.
 
 Test: `test-content/memtest` — slow paths (uncached halfword/byte stores, page-crossing word/`lha` and update forms through the uncached mirror with rA checked, PI interrupt mask written and read back, EFB peeks), 60000 `stfs`/`stfsx`/`stfsu` with double exponents 870–900, and `stwu`/`stfsu`/`stwux` into the gather pipe with rA and the PI FIFO write pointer checked. Old paths (the build before) = each switch on = each off, AOT on and off: `cfc6 320f` (sections `9f6e`, `2311`, `a51f`). In it, every integer slow path is `(direct)`, the stfs slow paths (40k) and gather-pipe update stores (9.6k) are gone. All earlier checksums unchanged.
+
+## rfi inline
+
+`rfi` ended every exception handler, PPCSync's real path and every interrupt return as a whole-instruction Interpreter fallback (after 25c483a: Fortune Street ~12% of its exits, WW ~3.6%). `Interpreter::rfi` is, apart from the user-mode check:
+
+```
+MSR = (MSR & ~0x87C0FFFF) | (SRR1 & 0x87C0FFFF);  MSR &= 0xFFFBFFFF;   // bit 18 cleared
+npc = SRR0;  MSRUpdated();
+```
+
+The compiled `rfi` now does exactly that from the cached state (SPRs and MSR live in `PowerPCState` anyway, so nothing to write back first): MSR computed and stored, the next PC set from SRR0, and `PowerPC::MSRUpdated` called through a helper (`WasmJitMSRUpdated`) only when it would do something — MSR.IR or DR changed (the MMU/fastmem mode), or DR set with a page table update pending. The block ends there, as before (`rfi` always did). In user mode (MSR.PR) it takes the Interpreter's path, which raises the program exception.
+
+Switch: `DOLPHIN_WASM_JIT_INLINE_RFI` (default on).
+
+Test: `test-content/rfitest` — 100000 rounds of three kinds of `rfi`: back to the next instruction with SRR1 = MSR with one of EE, FP, IP-free bits and bit 18 flipped; into real mode (IR/DR off) at the code's physical address, a store and load at physical 0x2004, and back to virtual; into user mode (PR) for an `addi`, then `sc` through a handler at 0xC00 that clears PR and `rfi`s back. MSR, SRR0/SRR1 and the loads checksummed. Before (Interpreter `rfi`) = inline on = inline off, AOT on and off: `b399 0962`. `sctest`, `exctest` and all earlier checksums unchanged.
