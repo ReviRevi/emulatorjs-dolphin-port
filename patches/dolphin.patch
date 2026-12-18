@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..38b5e6b142
+index 0000000000..bfc6551255
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6681 @@
+@@ -0,0 +1,6803 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4043,6 +4043,7 @@ index 0000000000..38b5e6b142
 +static bool s_inline_mtmsr = true;  // DOLPHIN_WASM_JIT_INLINE_MTMSR
 +static bool s_inline_hid0 = true;   // DOLPHIN_WASM_JIT_INLINE_HID0
 +static bool s_inline_dmal = true;   // DOLPHIN_WASM_JIT_INLINE_DMAL
++static bool s_hle_syscall = true;   // DOLPHIN_WASM_JIT_HLE_SYSCALL
 +
 +// DOLPHIN_WASM_JIT_EXIT_COUNT=1 (read when the JIT starts; no code at all
 +// when off): counts at run time every time compiled code hands an
@@ -6836,6 +6837,7 @@ index 0000000000..38b5e6b142
 +  s_inline_mtmsr = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_MTMSR", 1) != 0;
 +  s_inline_hid0 = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_HID0", 1) != 0;
 +  s_inline_dmal = WebGLDebugFlag("DOLPHIN_WASM_JIT_INLINE_DMAL", 1) != 0;
++  s_hle_syscall = WebGLDebugFlag("DOLPHIN_WASM_JIT_HLE_SYSCALL", 1) != 0;
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
@@ -7696,6 +7698,126 @@ index 0000000000..38b5e6b142
 +        if (FPRWritten(op.inst))
 +          emitter.ReloadF(op.inst.FD);
 +      };
++      // PPCSync's system call: `sc`, then the handler the OS puts at 0xC00
++      // (mfspr r9,HID0; ori r10,r9,8; mtspr HID0,r10 | isync; sync;
++      // mtspr HID0,r9 | rfi: three blocks, 4 + 6 + 2 cycles). Its net effect,
++      // done here: SRR0 = pc + 4, SRR1 = MSR & 0x87C0FFFF, r9 = HID0,
++      // r10 = HID0 | 8, MSR &= ~0x40000 (the exception's MSR changes undone by
++      // rfi's restore), on at pc + 4, 12 more cycles. Only when every step of
++      // the real sequence would do just that: the handler is there in RAM; no
++      // ISI/PROGRAM exception ahead of the system call in CheckExceptions;
++      // HID0 without ICFI (no cache flash); no page table update for rfi's
++      // MSRUpdated; and no time slice ending inside the handler (where the
++      // real path would run CoreTiming with EE off). Otherwise the
++      // Interpreter, as before.
++      if (s_hle_syscall && mode >= 2 && cb == AnyCallbackCast(Interpret<true>) &&
++          op.inst.hex == 0x44000002 && (bp->feature_flags & FEATURE_FLAG_PERFMON) == 0)
++      {
++        const u8* next = payload + sizeof(InterpretOperands);
++        if (next < end &&
++            *reinterpret_cast<const AnyCallback*>(next) == AnyCallbackCast(EndBlock<false>))
++        {
++          const u32 block_dc =
++              reinterpret_cast<const EndBlockOperands<false>*>(next + sizeof(AnyCallback))->downcount;
++          static const u32 handler[7] = {0x7D30FAA6, 0x612A0008, 0x7D50FBA6, 0x4C00012C,
++                                         0x7C0004AC, 0x7D30FBA6, 0x4C000064};
++          static bool told = false;
++          if (!told && !s_wasm_dry)
++          {
++            told = true;
++            const u32* v = reinterpret_cast<const u32*>(static_cast<uintptr_t>(machine.ram) + 0xC00);
++            bool same = true;
++            for (u32 k = 0; k < 7; k++)
++              same = same && Common::swap32(v[k]) == handler[k];
++            if (same)
++              printf("[jit] system call vector: PPCSync's handler, sc done inline\n");
++            else
++              printf("[jit] system call vector: %08x %08x %08x %08x %08x %08x %08x (not PPCSync's "
++                     "handler yet: sc through the Interpreter while it isn't)\n",
++                     Common::swap32(v[0]), Common::swap32(v[1]), Common::swap32(v[2]),
++                     Common::swap32(v[3]), Common::swap32(v[4]), Common::swap32(v[5]),
++                     Common::swap32(v[6]));
++          }
++          const u32 off_exceptions = static_cast<u32>(offsetof(PowerPC::PowerPCState, Exceptions));
++          const u32 off_pt =
++              static_cast<u32>(offsetof(PowerPC::PowerPCState, pagetable_update_pending));
++          // Both paths start from written-back registers, r9 and r10 in locals.
++          emitter.Flush();
++          emitter.Use(9);
++          emitter.Use(10);
++          c.Block();  // $done
++          c.Block();  // $real
++          for (u32 k = 0; k < 7; k++)
++          {
++            c.I32ConstU(machine.ram);
++            c.I32Load(0xC00 + 4 * k);
++            c.I32ConstU(Common::swap32(handler[k]));
++            c.I32Ne();
++            c.BrIf(0);
++          }
++          c.I32ConstU(ppc);
++          c.I32Load(off_exceptions);
++          c.I32ConstU(EXCEPTION_ISI | EXCEPTION_PROGRAM);
++          c.I32And();
++          c.BrIf(0);
++          emitter.PushSPR(SPR_HID0);
++          c.I32Const(1 << 11);  // ICFI
++          c.I32And();
++          c.BrIf(0);
++          c.I32ConstU(ppc);
++          c.I32Load(machine.msr);
++          c.LocalTee(L_T);
++          c.I32Const(0x10);  // DR, with a page table update pending
++          c.I32And();
++          c.I32Const(0);
++          c.I32Ne();
++          c.I32ConstU(ppc);
++          c.I32Load8U(off_pt);
++          c.I32And();
++          c.BrIf(0);
++          // No slice end between the blocks: downcount - (this block + 4 + 6) > 0.
++          c.I32ConstU(ppc);
++          c.I32Load(machine.downcount);
++          c.I32ConstU(block_dc + 10);
++          c.I32Sub();
++          c.I32Const(0);
++          c.I32LeS();
++          c.BrIf(0);
++          emitter.SetSPR(SPR_SRR0, [&] { c.I32ConstU(op.current_pc + 4); });
++          emitter.SetSPR(SPR_SRR1, [&] {
++            c.LocalGet(L_T);
++            c.I32ConstU(0x87C0FFFF);
++            c.I32And();
++          });
++          c.I32ConstU(ppc);
++          c.LocalGet(L_T);
++          c.I32ConstU(0xFFFBFFFF);
++          c.I32And();
++          c.I32Store(machine.msr);
++          emitter.SetGPR(9, [&] { emitter.PushSPR(SPR_HID0); });
++          emitter.SetGPR(10, [&] {
++            emitter.PushGPR(9);
++            c.I32Const(8);
++            c.I32Or();
++          });
++          // npc is pc + 4 already; the handler's 12 cycles (EndBlock takes this block's)
++          c.I32ConstU(ppc);
++          c.I32ConstU(ppc);
++          c.I32Load(machine.downcount);
++          c.I32Const(12);
++          c.I32Sub();
++          c.I32Store(machine.downcount);
++          c.Br(1);
++          c.End();  // $real: the Interpreter (registers are written back)
++          whole_fallback = true;
++          call_interpreter();
++          c.End();  // $done
++          if (!s_wasm_dry)
++            dolphin_wasm_jit_note_fallback(PPCTables::GetInstructionName(op.inst, op.current_pc));
++          p = payload + sizeof(InterpretOperands);
++          continue;
++        }
++      }
 +      // Cache the FPRs this instruction may touch, at its top level.
 +      if (s_fpr_cache)
 +        PrefetchFPRs(emitter, op.inst);

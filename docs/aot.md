@@ -534,3 +534,27 @@ Not a JIT change; found in Super Mario Sunshine's console (its game INI turns CP
 TTYD's report is 87% `slow path: lhz` (79M), and TP's is half store/load slow paths; the RAM, locked cache and gather-pipe stores already have fast paths, so these are something else. With `DOLPHIN_WASM_JIT_EXIT_COUNT=1`, every load/store slow path now also calls `WasmJitCountSlow` right before the Interpreter runs the instruction: it computes the effective address the way the Interpreter will (`(rA|0) + d`, `+ rB` for indexed forms, the 12-bit offset for psq_l/psq_st; the registers it reads are written back by then) and counts it per (instruction, where). The report gets a second table, "slow paths by address": hardware registers (0xCC00xxxx) exactly, with their block (CP, PE, VI, PI, MI, DSP, DI, SI, EXI, AI, GP), everything else by region (cached/uncached RAM, EFB, locked cache, other). Nothing is generated with counting off.
 
 Test: `test-content/slowtest` — known numbers of `lhz` from VI+0x2C, `lhzx` from DSP+0x04, `lwz` from PI+0x00, halfword stores to uncached RAM and `psq_l` from the EFB per loop (1000 : 500 : 250 : 200 : 100); the report shows each at its address in exactly those ratios. Regression checksums unchanged (no code without counting).
+
+## PPCSync's system call done inline (HLE)
+
+`sc` and its `rfi` are 23–30% of the remaining exits in TP, WW and Fortune Street. The GameCube OS uses `sc` only for `PPCSync()`, whose handler it copies to 0xC00:
+
+```
+mfspr r9, HID0 / ori r10, r9, 8 / mtspr HID0, r10      (block 1: 4 cycles)
+isync / sync / mtspr HID0, r9                          (block 2: 6 cycles; mtspr ends blocks)
+rfi                                                    (block 3: 2 cycles)
+```
+
+The real sequence: `Interpreter::sc` raises the system call exception and `CheckExceptions` takes it (SRR0 = pc + 4, SRR1 = MSR & 0x87C0FFFF, LE = ILE, MSR &= ~0x04EF36, pc = 0xC00); the three blocks run; `rfi` restores MSR's 0x87C0FFFF bits from SRR1, clears bit 18 and goes to SRR0. Its net effect: SRR0 = pc + 4, SRR1 = MSR & 0x87C0FFFF, r9 = HID0, r10 = HID0 | 8, HID0 unchanged, MSR &= 0xFFFBFFFF (checked over 2M random MSRs: the exception's changes are exactly undone), on at pc + 4, 12 more cycles. The compiled `sc` now does just that, when every step would:
+
+- the handler's seven words are at physical 0xC00 (checked at run time: a game that changes it gets the real path, whatever it put there);
+- no ISI/PROGRAM exception pending (they come before the system call in `CheckExceptions`);
+- HID0.ICFI clear (else a `mtspr HID0` would flash the instruction cache and drop compiled code);
+- no page table update for `rfi`'s `MSRUpdated` (MSR.DR with one pending);
+- no time slice ending inside the handler: CoreTiming (and external interrupts) run only between blocks once downcount ≤ 0, so the inline path is taken only if downcount − (this block's cycles + 4 + 6) > 0. Then the real path would have gone straight through the three blocks, and the inline one ends at pc + 4 with the same downcount (−12 on top of the block's own), so CoreTiming sees the same time at the same place.
+
+Otherwise the Interpreter, as before. `isync`/`sync` are no-ops in Dolphin. The first `sc` compiled logs whether the vector holds the handler.
+
+Switch: `DOLPHIN_WASM_JIT_HLE_SYSCALL` (default on).
+
+Test: `test-content/sctest` — installs the handler, 200000 `sc` with MSR FE0/FE1/RI varied, every 997th with the handler patched (dcbst/icbi) so the real path runs; r9, r10, SRR0, SRR1, MSR, HID0 checksummed. Then 100000 `sc` with decrementer interrupts on (a counting handler at 0x900): the interrupt count and a time base sum depend only on cycle accounting. Inline on = off, AOT on and off: `081d 79c6`, 195 interrupts, time base sum `04f7`. In it, `sc` exits go 1,036,020 → 38,579 and `rfi` 875,732 → 38,243 (the rest: the patched handler and slice ends). All earlier checksums unchanged.
