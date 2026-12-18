@@ -2445,10 +2445,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..7961601628
+index 0000000000..38b5e6b142
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,6599 @@
+@@ -0,0 +1,6681 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4113,6 +4113,63 @@ index 0000000000..7961601628
 +  }
 +  return names.emplace(key, fmt::format("{} {}{}", mt ? "mtspr" : "mfspr", index, n))
 +      .first->second.c_str();
++}
++
++// Slow paths of loads/stores by address (with DOLPHIN_WASM_JIT_EXIT_COUNT):
++// right before the Interpreter runs the instruction, its effective address
++// computed the way it will (the registers it reads are written back by then),
++// counted per (instruction, where): a hardware register exactly, anything else
++// by region.
++std::map<std::pair<const char*, u32>, u64> s_slow_where;
++u32 SlowAddress(UGeckoInstruction inst)
++{
++  const PowerPC::PowerPCState& s = *s_helper_ppc;
++  const u32 a = inst.RA ? s.gpr[inst.RA] : 0;
++  switch (inst.OPCD)
++  {
++  case 31:  // indexed: (rA|0) + rB
++    return a + s.gpr[inst.RB];
++  case 4:   // psq_lx, psq_stx, psq_lux, psq_stux: (rA|0) + rB
++    return a + s.gpr[inst.RB];
++  case 56: case 57: case 60: case 61:  // psq_l(u), psq_st(u): 12-bit offset
++    return a + static_cast<u32>(static_cast<s32>(inst.SIMM_12));
++  default:  // D-form: (rA|0) + d
++    return a + static_cast<u32>(static_cast<s32>(inst.SIMM_16));
++  }
++}
++// Where an address is: the key the report groups by. Hardware registers
++// (0xCC00xxxx / 0x0C00xxxx) exactly; the rest by top byte (low bit 1 marks a
++// region).
++u32 SlowWhereKey(u32 ea)
++{
++  if ((ea & 0x3FFF0000) == 0x0C000000)  // 0xCC00xxxx (and 0x0C00xxxx in real mode)
++    return ea & ~1u;
++  return (ea & 0xFF000000) | 1;
++}
++void WasmJitCountSlow(u32 inst_ptr, u32 name)
++{
++  const UGeckoInstruction inst = *reinterpret_cast<const UGeckoInstruction*>(inst_ptr);
++  s_slow_where[{reinterpret_cast<const char*>(name), SlowWhereKey(SlowAddress(inst))}]++;
++}
++std::string SlowWhereName(u32 key)
++{
++  if (key & 1)
++  {
++    const u32 top = key >> 24;
++    const char* r = (top == 0x80 || top == 0x81) ? "RAM (cached)" :
++                    (top == 0xC0 || top == 0xC1) ? "RAM (uncached)" :
++                    (top == 0xC8 || top == 0x08) ? "EFB" :
++                    (top == 0xE0)                ? "locked cache" :
++                    (top == 0xCC || top == 0x0C) ? "hardware" :
++                                                   "unmapped/other";
++    return fmt::format("{} {:02X}xxxxxx", r, top);
++  }
++  const u32 o = key & 0xFFFF;
++  const char* blk = o < 0x1000 ? "CP" : o < 0x2000 ? "PE" : o < 0x3000 ? "VI" :
++                    o < 0x4000 ? "PI" : o < 0x5000 ? "MI" : o < 0x6000 ? "DSP" :
++                    o < 0x6400 ? "DI" : o < 0x6800 ? "SI" : o < 0x6C00 ? "EXI" :
++                    o < 0x8000 ? "AI" : o < 0x9000 ? "GP" : "?";
++  return fmt::format("{:08X} ({})", key, blk);
 +}
 +}  // namespace
 +// DOLPHIN_WASM_JIT_PSQ_QUANT=0: psq_l/psq_st with integer GQR types go to the Interpreter.
@@ -7618,7 +7675,18 @@ index 0000000000..7961601628
 +        }
 +        else
 +        {
-+          count_exit(PPCTables::GetInstructionName(op.inst, op.current_pc), whole_fallback);
++          const char* name = PPCTables::GetInstructionName(op.inst, op.current_pc);
++          count_exit(name, whole_fallback);
++          // A load/store's slow path: where it went (the registers its address
++          // reads are written back by now, for the Interpreter).
++          const GekkoOPInfo* info = PPCTables::GetOpInfo(op.inst, op.current_pc);
++          if (s_exit_count && !whole_fallback && name && info && (info->flags & FL_LOADSTORE))
++          {
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.inst)));
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(name)));
++            c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&WasmJitCountSlow)));
++            c.CallIndirect(TYPE_V_II);
++          }
 +        }
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.interpreter)));
 +        c.I32ConstU(static_cast<u32>(reinterpret_cast<uintptr_t>(&op.inst)));
@@ -8460,12 +8528,26 @@ index 0000000000..7961601628
 +                       total ? 100.0 * s_exit_hits[i] / total : 0.0,
 +                       s_exit_full[i] ? "" : "slow path: ", s_exit_names[i]);
 +  }
++  // Load/store slow paths by address: hardware registers exactly, the rest by region.
++  if (!s_slow_where.empty())
++  {
++    std::vector<std::pair<std::pair<const char*, u32>, u64>> where(s_slow_where.begin(),
++                                                                   s_slow_where.end());
++    std::sort(where.begin(), where.end(),
++              [](const auto& a, const auto& b) { return a.second > b.second; });
++    out += "  slow paths by address:\n";
++    for (std::size_t k = 0; k < where.size() && k < 40; k++)
++      out += fmt::format("{:>12}  {:5.1f}%  {} @ {}\n", where[k].second,
++                         total ? 100.0 * where[k].second / total : 0.0, where[k].first.first,
++                         SlowWhereName(where[k].first.second));
++  }
 +  EM_ASM({ console.log(UTF8ToString($0)); }, out.c_str());
 +}
 +extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_wasm_jit_exit_reset()
 +{
 +  for (int i = 0; i < EXIT_SLOTS; i++)
 +    s_exit_hits[i] = 0;
++  s_slow_where.clear();
 +}
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE u32 dolphin_aot_counter(int i)

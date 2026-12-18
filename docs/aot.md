@@ -528,3 +528,9 @@ Test: `test-content/dmatest` — 3000 random DMAs RAM → locked cache (1–127 
 ## WebGPU: EFB depth peeks through a color texture
 
 Not a JIT change; found in Super Mario Sunshine's console (its game INI turns CPU EFB access on): at 1x internal resolution every EFB depth peek copied a 64×64 tile straight out of the Depth32Float EFB with `copyTextureToBuffer`, which WebGPU refuses for depth formats ("the entire subresource must be copied"), so the command buffer, and with it the frame's other work in that submit, was dropped. The backend claimed `bSupportsPartialDepthCopies`; it now says false, so Dolphin draws the tile into its R32F EFB cache texture first and copies that (the path D3D takes, and the one WebGPU already took above 1x).
+
+## Exit report: load/store slow paths by address
+
+TTYD's report is 87% `slow path: lhz` (79M), and TP's is half store/load slow paths; the RAM, locked cache and gather-pipe stores already have fast paths, so these are something else. With `DOLPHIN_WASM_JIT_EXIT_COUNT=1`, every load/store slow path now also calls `WasmJitCountSlow` right before the Interpreter runs the instruction: it computes the effective address the way the Interpreter will (`(rA|0) + d`, `+ rB` for indexed forms, the 12-bit offset for psq_l/psq_st; the registers it reads are written back by then) and counts it per (instruction, where). The report gets a second table, "slow paths by address": hardware registers (0xCC00xxxx) exactly, with their block (CP, PE, VI, PI, MI, DSP, DI, SI, EXI, AI, GP), everything else by region (cached/uncached RAM, EFB, locked cache, other). Nothing is generated with counting off.
+
+Test: `test-content/slowtest` — known numbers of `lhz` from VI+0x2C, `lhzx` from DSP+0x04, `lwz` from PI+0x00, halfword stores to uncached RAM and `psq_l` from the EFB per loop (1000 : 500 : 250 : 200 : 100); the report shows each at its address in exactly those ratios. Regression checksums unchanged (no code without counting).
