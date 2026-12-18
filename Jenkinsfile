@@ -144,7 +144,9 @@ pipeline {
                   """)
                   junit(testResults: "results-${idx}.xml", allowEmptyResults: true)
                   archiveArtifacts(artifacts: "shots-${idx}/**", allowEmptyArchive: true)
-                  if (rc != 0 && !fileExists("results-${idx}.xml")) error("Shard ${idx + 1}/${n} didn't finish (exit ${rc})")
+                  // Failed cases are in the JUnit results (the build turns UNSTABLE); a
+                  // shard that couldn't report at all is marked too, the others go on.
+                  if (rc != 0 && !fileExists("results-${idx}.xml")) unstable("Shard ${idx + 1}/${n} didn't finish (exit ${rc}): see its log")
               }
             }
           }

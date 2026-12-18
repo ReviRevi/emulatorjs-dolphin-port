@@ -82,50 +82,72 @@ function readRows(png, rows) {
   }).join(' ');
 }
 
-const browser = await chromium.launch({
-  headless: true,
-  ...(opt.chrome ? { executablePath: opt.chrome } : {}),
-  args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage',
-         '--autoplay-policy=no-user-gesture-required'],
-});
+// One browser for the run; launched again if it dies (a crash in one case
+// mustn't end the others).
+let browser = null;
+async function getBrowser() {
+  if (browser && browser.isConnected()) return browser;
+  browser = await chromium.launch({
+    headless: true,
+    ...(opt.chrome ? { executablePath: opt.chrome } : {}),
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage',
+           '--autoplay-policy=no-user-gesture-required'],
+  });
+  return browser;
+}
 
+// One case. Never throws: anything that goes wrong is that case's failure,
+// with the page's last console lines (and its screenshot, with --shots).
 async function run(c) {
   const exp = expected[c.name];
   const rows = [300, 330, ...Object.keys(exp.extra || {}).map(Number)];
   const want = [exp.rows, ...Object.values(exp.extra || {})].join(' ');
   const t0 = Date.now();
-  const ctx = await browser.newContext({ viewport: { width: 1000, height: 760 } });
-  const page = await ctx.newPage();
-  const problems = [];
-  page.on('console', (m) => { const t = m.text(); if (/RuntimeError|Aborted|unreachable/i.test(t)) problems.push(t.slice(0, 300)); });
-  page.on('pageerror', (e) => problems.push(`pageerror: ${e.message.slice(0, 300)}`));
-  await page.addInitScript(([e, aot]) => {
-    for (const [k, v] of Object.entries(e)) globalThis[k] = v;
-    globalThis.DOLPHIN_AOT = aot;
-    globalThis.DOLPHIN_AOT_PIN = 1;
-  }, [env, c.aot]);
-  await page.goto(`${base}/?game=${c.name}.dol`);
-  // Drawn and stable: not all zero (nothing drawn yet), the same twice in a row.
-  let got = '', prev = '', shot = null;
-  const zero = rows.map(() => '0000').join(' ');
-  while (Date.now() - t0 < opt.timeout * 1000) {
-    await page.waitForTimeout(3000);
-    shot = await page.screenshot();
-    got = readRows(PNG.sync.read(shot), rows);
-    if (got.slice(0, 9) !== '0000 0000' && got !== zero && got === prev) break;
-    prev = got;
+  const problems = [], tail = [];
+  let got = '', prev = '', shot = null, why = '', ctx = null;
+  try {
+    ctx = await (await getBrowser()).newContext({ viewport: { width: 1000, height: 760 } });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(30000);
+    page.on('console', (m) => {
+      const t = m.text().slice(0, 300);
+      if (t.trim()) { tail.push(t); if (tail.length > 40) tail.shift(); }
+      if (/RuntimeError|Aborted|unreachable/i.test(t)) problems.push(t);
+    });
+    page.on('pageerror', (e) => problems.push(`pageerror: ${e.message.slice(0, 300)}`));
+    page.on('crash', () => problems.push('page crashed'));
+    await page.addInitScript(([e, aot]) => {
+      for (const [k, v] of Object.entries(e)) globalThis[k] = v;
+      globalThis.DOLPHIN_AOT = aot;
+      globalThis.DOLPHIN_AOT_PIN = 1;
+    }, [env, c.aot]);
+    await page.goto(`${base}/?game=${c.name}.dol`);
+    // Drawn and stable: not all zero (nothing drawn yet), the same twice in a row.
+    const zero = rows.map(() => '0000').join(' ');
+    while (Date.now() - t0 < opt.timeout * 1000) {
+      await page.waitForTimeout(3000);
+      shot = await page.screenshot({ timeout: 30000 });
+      got = readRows(PNG.sync.read(shot), rows);
+      if (got.slice(0, 9) !== '0000 0000' && got !== zero && got === prev) break;
+      prev = got;
+    }
+    why = /^[0 ]+$/.test(got) ? `nothing drawn in ${opt.timeout}s` :
+          got !== prev ? `no stable result in ${opt.timeout}s (last read ${got})` : `got ${got}, want ${want}`;
+  } catch (e) {
+    why = `error: ${String(e.message || e).split('\n')[0].slice(0, 200)} (last read ${got || 'nothing'})`;
+    got = `error`;
   }
-  await ctx.close();
+  try { if (ctx) await ctx.close(); } catch { /* browser gone */ }
   const secs = (Date.now() - t0) / 1000;
   const ok = got === want && got === prev;
   if (!ok && opt.shots && shot) {
     fs.mkdirSync(opt.shots, { recursive: true });
     fs.writeFileSync(path.join(opt.shots, `${c.name}-aot${c.aot}.png`), shot);
   }
-  const why = got !== prev ? `no stable result in ${opt.timeout}s (last read ${got})` : `got ${got}, want ${want}`;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${c.name} aot=${c.aot}: ${got}${ok ? '' : `  (${why})`}  ${secs.toFixed(0)}s`);
   for (const p of problems.slice(0, 5)) console.log(`       ${p}`);
-  return { ...c, ok, secs, why, problems };
+  if (!ok) for (const t of tail) console.log(`       | ${t}`);
+  return { ...c, ok, secs, why, problems, tail: ok ? [] : tail };
 }
 
 const results = [];
@@ -133,7 +155,7 @@ let next = 0;
 await Promise.all(Array.from({ length: Math.max(1, Number(opt.jobs)) }, async () => {
   while (next < cases.length) { const c = cases[next++]; results.push(await run(c)); }
 }));
-await browser.close();
+try { if (browser) await browser.close(); } catch { /* already gone */ }
 server.close();
 
 if (opt.junit) {
@@ -142,7 +164,7 @@ if (opt.junit) {
   const xml = [`<?xml version="1.0" encoding="UTF-8"?>`,
     `<testsuite name="gc-core regression (shard ${opt.shard})" tests="${results.length}" failures="${fails}">`,
     ...results.map((r) => `  <testcase classname="aot${r.aot}" name="${esc(r.name)}" time="${r.secs.toFixed(1)}">` +
-      (r.ok ? '' : `<failure message="${esc(r.why)}">${esc([r.why, ...r.problems].join('\n'))}</failure>`) + `</testcase>`),
+      (r.ok ? '' : `<failure message="${esc(r.why)}">${esc([r.why, ...r.problems, '', 'console (last lines):', ...r.tail].join('\n'))}</failure>`) + `</testcase>`),
     `</testsuite>`, ''].join('\n');
   fs.writeFileSync(opt.junit, xml);
 }
