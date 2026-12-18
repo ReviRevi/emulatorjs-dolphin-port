@@ -11,8 +11,8 @@
 // website build with this core: Build-and-Deploy-Website with
 // WEBSITE_BRANCH=<branch> if the website has that branch, else master with
 // GC_CORE_REF=<branch> and IMAGE_TAG=<branch> (main: the usual
-// website:master). Never deployed from here (DEPLOY off); untick
-// BUILD_WEBSITE to skip it.
+// website:master), deployed (DEPLOY on: the live site gets this core)
+// unless DEPLOY_WEBSITE is unticked; untick BUILD_WEBSITE to skip it.
 //
 // Job setup: Pipeline script from SCM, this repo, branch main, script path
 // Jenkinsfile. Run it once by hand so Jenkins registers the webhook trigger.
@@ -38,7 +38,8 @@ pipeline {
     string(name: 'JOBS', defaultValue: '1', description: 'Cases at a time in each pod (the pod template is sized for 1)')
     string(name: 'ONLY', defaultValue: '', description: 'Only these test DOLs (comma-separated names); empty: all')
     string(name: 'ENV_FLAGS', defaultValue: '', description: 'DOLPHIN_* switches for every case, e.g. DOLPHIN_WASM_JIT_HLE_SYSCALL=0 (space-separated)')
-    booleanParam(name: 'BUILD_WEBSITE', defaultValue: true, description: 'When every case passes (full runs only), build the website with this core (not deployed)')
+    booleanParam(name: 'BUILD_WEBSITE', defaultValue: true, description: 'When every case passes (full runs only), build the website with this core (deployed unless DEPLOY_WEBSITE is unticked)')
+    booleanParam(name: 'DEPLOY_WEBSITE', defaultValue: true, description: 'Deploy that website build (the live site gets this core)')
   }
 
   triggers {
@@ -175,11 +176,13 @@ pipeline {
             if (tag.length() > 128) tag = tag.substring(0, 128)
             m = [WEBSITE_BRANCH: 'master', GC_CORE_REF: b, IMAGE_TAG: tag]
           }
-          echo("All passed: starting ${env.WEBSITE_JOB} with ${m} (DEPLOY off)")
+          // A new parameter is null in the first build after it's added: on, as its default.
+          def deploy = params.DEPLOY_WEBSITE != false
+          echo("All passed: starting ${env.WEBSITE_JOB} with ${m} (DEPLOY ${deploy ? 'on' : 'off'})")
           def p = [string(name: 'WEBSITE_BRANCH', value: m.WEBSITE_BRANCH)]
           if (m.GC_CORE_REF) p += [string(name: 'GC_CORE_REF', value: m.GC_CORE_REF)]
           if (m.IMAGE_TAG) p += [string(name: 'IMAGE_TAG', value: m.IMAGE_TAG)]
-          p += [booleanParam(name: 'DEPLOY', value: false)]
+          p += [booleanParam(name: 'DEPLOY', value: deploy)]
           build(job: env.WEBSITE_JOB, parameters: p, wait: false)
         }
       }
