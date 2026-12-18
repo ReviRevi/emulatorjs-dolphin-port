@@ -7,6 +7,13 @@
 // parallel; results show as JUnit tests on the build, and a failing case's
 // screenshot is archived. Nothing is built from source here.
 //
+// When every case passes (a full run: no ONLY or ENV_FLAGS), it starts the
+// website build with this core: Build-and-Deploy-Website with
+// WEBSITE_BRANCH=<branch> if the website has that branch, else master with
+// GC_CORE_REF=<branch> and IMAGE_TAG=<branch> (main: the usual
+// website:master). Never deployed from here (DEPLOY off); untick
+// BUILD_WEBSITE to skip it.
+//
 // Job setup: Pipeline script from SCM, this repo, branch main, script path
 // Jenkinsfile. Run it once by hand so Jenkins registers the webhook trigger.
 // Webhook (this repo, push events, application/json): the same URL as the
@@ -31,6 +38,7 @@ pipeline {
     string(name: 'JOBS', defaultValue: '1', description: 'Cases at a time in each pod (the pod template is sized for 1)')
     string(name: 'ONLY', defaultValue: '', description: 'Only these test DOLs (comma-separated names); empty: all')
     string(name: 'ENV_FLAGS', defaultValue: '', description: 'DOLPHIN_* switches for every case, e.g. DOLPHIN_WASM_JIT_HLE_SYSCALL=0 (space-separated)')
+    booleanParam(name: 'BUILD_WEBSITE', defaultValue: true, description: 'When every case passes (full runs only), build the website with this core (not deployed)')
   }
 
   triggers {
@@ -53,6 +61,8 @@ pipeline {
 
   environment {
     REPO_URL     = 'https://github.com/ReviRevi/emulatorjs-dolphin-port.git'
+    WEBSITE_REPO = 'https://github.com/ReviRevi/Website.git'
+    WEBSITE_JOB  = 'Build-and-Deploy-Website'
   }
 
   options {
@@ -93,6 +103,13 @@ pipeline {
           currentBuild.description = subject.length() > 100 ? subject.substring(0, 100) + '…' : subject
           if (env.HAS_SUITE != 'true') echo("No regression suite on ${env.BRANCH_RESOLVED} @ ${env.GIT_SHA}: nothing to run.")
         }
+        // Whether the website has this branch too (for the website build after the tests).
+        withCredentials([gitUsernamePassword(credentialsId: 'github-token')]) {
+          script {
+            env.WEBSITE_HAS_BRANCH = (sh(returnStatus: true, script:
+              "git ls-remote --exit-code --heads '${env.WEBSITE_REPO}' 'refs/heads/${env.BRANCH_RESOLVED}' >/dev/null") == 0).toString()
+          }
+        }
       }
     }
 
@@ -132,6 +149,36 @@ pipeline {
             }
           }
           parallel shards
+        }
+      }
+    }
+
+    stage('Website') {
+      when {
+        expression {
+          env.HAS_SUITE == 'true' && params.BUILD_WEBSITE && !params.ONLY.trim() && !params.ENV_FLAGS.trim() &&
+            currentBuild.currentResult == 'SUCCESS'
+        }
+      }
+      steps {
+        script {
+          def b = env.BRANCH_RESOLVED
+          def m
+          if (b in ['main', 'master']) {
+            m = [WEBSITE_BRANCH: 'master']
+          } else if (env.WEBSITE_HAS_BRANCH == 'true') {
+            m = [WEBSITE_BRANCH: b]
+          } else {
+            def tag = b.replaceAll('[^A-Za-z0-9_.-]', '-').replaceAll('^[.-]+', '')
+            if (tag.length() > 128) tag = tag.substring(0, 128)
+            m = [WEBSITE_BRANCH: 'master', GC_CORE_REF: b, IMAGE_TAG: tag]
+          }
+          echo("All passed: starting ${env.WEBSITE_JOB} with ${m} (DEPLOY off)")
+          def p = [string(name: 'WEBSITE_BRANCH', value: m.WEBSITE_BRANCH)]
+          if (m.GC_CORE_REF) p += [string(name: 'GC_CORE_REF', value: m.GC_CORE_REF)]
+          if (m.IMAGE_TAG) p += [string(name: 'IMAGE_TAG', value: m.IMAGE_TAG)]
+          p += [booleanParam(name: 'DEPLOY', value: false)]
+          build(job: env.WEBSITE_JOB, parameters: p, wait: false)
         }
       }
     }
