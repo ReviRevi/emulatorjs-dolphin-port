@@ -612,3 +612,27 @@ Tests:
 - `test-content/uctest` — stw/sth/stfd at any alignment through the uncached mirror, some crossing a page; lwz at any alignment; read back through the cached mirror; the PI interrupt cause at the end. `222a 9b3b`, cause `0001`: JIT off = new = `BAT_CROSS=0` (before the guard fix: `c7a3 1df6`).
 
 `scripts/regress.mjs` also got `--report 1` (prints the exit report after the case; use with `--env DOLPHIN_WASM_JIT_EXIT_COUNT=1`).
+
+## Codegen profiling; libusb and hidapi out of the WebAssembly build
+
+**libusb / hidapi.** In a Fortune Street trace (20261218T095553) one thread spent the whole session in `libusb_handle_events_timeout_completed`: Dolphin's libusb event thread (`LibusbUtils.cpp`) loops on it with a 5 s timeout, and in the browser there's nothing for it to wait on, so it returns at once and the loop spins a core for as long as a Wii game runs. The browser has no USB for libusb to reach anyway (passthrough devices, the GameCube controller adapter), nor HID for real Wii Remotes (hidapi, built on libusb there). Both are left out of the Emscripten build now (`CMakeLists.txt`: `NOT EMSCRIPTEN`); Dolphin uses its stub USB context, as on Android and iOS. No effect on emulation. (Because `__LIBUSB__` is a global definition, the change recompiles everything once.)
+
+**Where the CPU thread's time goes** (same trace): 82% in AOT-compiled game code, 0.6% block JIT, ~13% core (dispatcher 1.9%, hardware reads 1.5%, cache-line invalidation, CoreTiming, gather pipe), ~5% waiting. The game code is spread out: 1073 functions, 70 of them make half the time, the hottest 3.2%. So gains have to come from cheaper compiled code in general, not from a few functions.
+
+**`DOLPHIN_AOT_PROFILE=1`** (read when the JIT starts; off: no code at all) gives every function compiled as one unit (AOT) a row of 64-bit counters its own code adds to:
+
+| counter | what |
+|---|---|
+| entries | entered (dispatcher or direct call) |
+| blocks, instructions | blocks run (each pass of a block's own loop counted), PowerPC instructions in them |
+| own loop | a block looping back to its own start, registers in place |
+| dispatch | a jump to another block of the function through the `br_table` at the top |
+| leaves, calls, resumed | left through the shared exit; of those calls; back from a direct call with registers reloaded |
+| loads, stores | GPR / FPR-half loads from and stores to PowerPCState (the register traffic the pinning is meant to avoid) |
+| slow | Interpreter fallbacks, callbacks, direct slow paths (not CheckIdle) |
+
+`EJS_emulator.Module._dolphin_aot_profile_report(n)` prints the totals (instructions per block, blocks per entry, how blocks are reached, loads/stores per 100 instructions, stores per leave, slow paths) and the top n functions (default 60) by instructions run; `_dolphin_aot_profile_reset()` zeroes them. Counting slows compiled code, so time comes from traces taken with it off; the counts are exact either way.
+
+**`scripts/traceprof.py`** reads a Chrome trace: names the core's functions from `symbols/`, splits each busy thread's time (game code AOT / JIT, core, waiting), shows how concentrated the CPU thread's game code is and its top functions; `--map` names them from a game symbol map (Dolphin / CodeWarrior format), `--profile` joins the profile report: per function, its share of game-code time over its share of instructions run (1.00x = average), next to its instructions per block, dispatch share, register loads/stores and calls. `scripts/regress.mjs --report profile` prints the report after each test case.
+
+What to look for first: stores per leave (every exit writes back every pinned register the function writes anywhere: `MarkPinnedDirty`), the dispatch share (an indirect branch per block-to-block jump), and calls per entry (write-back and reload around every call between functions).

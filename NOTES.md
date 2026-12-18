@@ -53,7 +53,9 @@ Most changes reuse paths the libretro fork already has for Switch 2 / webOS (no 
 - Platform `#if` fixes: `Timer.cpp` (CLOCK_MONOTONIC), `DriverDetails.cpp` (OS_ALL),
   `Socket.h` / `AMMediaboard.cpp` / `EXI_DeviceEthernet.h` (POSIX socket branch),
   `Thread.cpp` (no `pthread_setname_np`), `MemoryUtil.cpp` (no `sysinfo`).
-- **libusb**: null backend under Emscripten (`Externals/libusb/CMakeLists.txt`).
+- **libusb, hidapi**: not built for Emscripten (top-level `CMakeLists.txt`, `NOT EMSCRIPTEN`;
+  docs/aot.md). libusb's null backend left its event thread spinning a core on Wii games;
+  real Wii Remotes are planned through WebHID instead (not libusb/hidapi).
 - **zlib-ng**: configure with `-DWITH_OPTIM=OFF` (Emscripten's toolchain reports x86).
 - **SFML**: treat Emscripten as Linux (`patches/dolphin-sfml.patch`).
 

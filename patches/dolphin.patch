@@ -1,3 +1,32 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2c03f99e05..2d0beae6ec 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -800,7 +800,12 @@ if(ENABLE_CUBEB)
+   add_definitions(-DHAVE_CUBEB)
+ endif()
+ 
+-if(NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT SWITCH2)
++# Not in the WebAssembly build: the browser has no USB for libusb to reach
++# (passthrough devices, the GameCube controller adapter), and its event
++# thread (LibusbUtils.cpp) then spins a whole core while a Wii game runs:
++# libusb_handle_events_timeout_completed returns at once. Without
++# __LIBUSB__, Dolphin uses its stub context, as on Android/iOS.
++if(NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT SWITCH2 AND NOT EMSCRIPTEN)
+   dolphin_find_optional_system_library(LibUSB Externals/libusb)
+   add_definitions(-D__LIBUSB__)
+ endif()
+@@ -821,7 +826,9 @@ dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
+ 
+ dolphin_find_optional_system_library(CURL Externals/curl)
+ 
+-if(NOT ANDROID AND NOT IOS AND NOT SWITCH2)
++# hidapi (real Wii Remotes over HID) sits on libusb here: not in the
++# WebAssembly build either (see LibUSB above).
++if(NOT ANDROID AND NOT IOS AND NOT SWITCH2 AND NOT EMSCRIPTEN)
+   dolphin_find_optional_system_library(HIDAPI Externals/hidapi)
+ endif()
+ 
 diff --git a/Externals/FFmpeg-bin b/Externals/FFmpeg-bin
 --- a/Externals/FFmpeg-bin
 +++ b/Externals/FFmpeg-bin
@@ -2445,10 +2474,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..e6f3f5e963
+index 0000000000..229a9f9a4b
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,7263 @@
+@@ -0,0 +1,7445 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2929,10 +2958,71 @@ index 0000000000..e6f3f5e963
 +  return 0;
 +}
 +
++// DOLPHIN_AOT_PROFILE=1 (docs/aot.md, "Codegen profiling"): every function
++// compiled as one unit gets a row of 64-bit counters its code adds to at run
++// time: how often it's entered, its blocks run, how they're reached (own loop,
++// the dispatch at the top), how it leaves, and its register traffic to and
++// from PowerPCState. Off: no code at all. The counts are exact; the time the
++// counting costs isn't (profile timing with the switch off: traces).
++enum AotProf : u32
++{
++  P_ENTRY,     // entered (from the dispatcher or a direct call)
++  P_BLOCK,     // blocks run (each pass of a block's own loop included)
++  P_INSN,      // PowerPC instructions in those blocks (skipped forward regions counted)
++  P_LOOP,      // a block's own loop taken (back to its start, registers in place)
++  P_DISPATCH,  // a jump to another block of the function through the dispatch at the top
++  P_LEAVE,     // left through the shared exit (out of time, a call, a branch out)
++  P_CALL,      // of those: a call
++  P_RESUME,    // back from a direct call, registers reloaded, carried on
++  P_LOAD,      // GPR / FPR-half loads from PowerPCState
++  P_STORE,     // GPR / FPR-half stores to PowerPCState
++  P_SLOW,      // Interpreter fallbacks, callbacks and direct slow paths (CheckIdle not)
++  P_COUNT
++};
++struct AotProfRow
++{
++  u64 c[P_COUNT];
++  u32 lo, hi, blocks, bytes;
++};
++static bool s_aot_profile = false;
++static AotProfRow* s_prof_rows = nullptr;
++static constexpr u32 PROF_ROWS = 1u << 16;
++static std::atomic<u32> s_prof_n{0};
++static u32 AotProfNewRow(u32 lo, u32 hi, u32 blocks)
++{
++  if (!s_prof_rows)
++    s_prof_rows = new AotProfRow[PROF_ROWS]();
++  const u32 i = s_prof_n.fetch_add(1);
++  if (i >= PROF_ROWS)
++    return 0;
++  AotProfRow& r = s_prof_rows[i];
++  r = AotProfRow{};
++  r.lo = lo;
++  r.hi = hi;
++  r.blocks = blocks;
++  return static_cast<u32>(reinterpret_cast<uintptr_t>(&r));
++}
++
 +class Emitter
 +{
 +public:
 +  Emitter(WasmJit::CodeWriter& c, const Machine& m) : c(c), m(m) {}
++
++  // DOLPHIN_AOT_PROFILE: this function's AotProfRow (0: not counting).
++  u32 prof = 0;
++  // counter[slot] += k at run time (stack-neutral: anywhere code can go)
++  void ProfAdd(u32 slot, u32 k = 1)
++  {
++    if (!prof || !k)
++      return;
++    const u32 a = prof + 8 * slot;
++    c.I32ConstU(a);
++    c.I32ConstU(a);
++    c.I64Load();
++    c.I64Const(k);
++    c.I64Add();
++    c.I64Store();
++  }
 +
 +  // AOT functions: the uncommon address translation (TranslateGeneric) is a
 +  // call to the module's helper for that access instead of inline code (see
@@ -2991,6 +3081,7 @@ index 0000000000..e6f3f5e963
 +    c.I32Load(m.gpr + 4 * r);
 +    c.LocalSet(L_GPR0 + r);
 +    loaded |= 1u << r;
++    ProfAdd(P_LOAD);
 +  }
 +  // r = value()
 +  template <typename F>
@@ -3012,6 +3103,7 @@ index 0000000000..e6f3f5e963
 +  void Flush(bool keep_dirty = false)
 +  {
 +    ever_dirty |= dirty;
++    u32 n = 0;
 +    for (u32 r = 0; r < 32; r++)
 +    {
 +      if (!(dirty & (1u << r)))
@@ -3019,7 +3111,9 @@ index 0000000000..e6f3f5e963
 +      c.I32ConstU(m.ppc);
 +      c.LocalGet(L_GPR0 + r);
 +      c.I32Store(m.gpr + 4 * r);
++      n++;
 +    }
++    ProfAdd(P_STORE, n);
 +    if (!keep_dirty)
 +      dirty = 0;
 +    FlushF(keep_dirty);
@@ -3033,6 +3127,7 @@ index 0000000000..e6f3f5e963
 +    if (!s_lean_fallback || !InterpreterRegs(inst, g, f))
 +      return false;
 +    ever_dirty |= dirty;
++    u32 n = 0;
 +    for (u32 r = 0; r < 32; r++)
 +    {
 +      if (!((dirty & g) & (1u << r)))
@@ -3040,6 +3135,7 @@ index 0000000000..e6f3f5e963
 +      c.I32ConstU(m.ppc);
 +      c.LocalGet(L_GPR0 + r);
 +      c.I32Store(m.gpr + 4 * r);
++      n++;
 +    }
 +    for (u32 r = 0; r < 32; r++)
 +    {
@@ -3053,8 +3149,10 @@ index 0000000000..e6f3f5e963
 +        c.I32ConstU(m.ppc);
 +        c.LocalGet(L_PS0 + b);
 +        c.F64Store(PSOff(r, h));
++        n++;
 +      }
 +    }
++    ProfAdd(P_STORE, n);
 +    return true;
 +  }
 +  // After the Interpreter ran `inst` (FlushFor): its GPR results from
@@ -3144,6 +3242,7 @@ index 0000000000..e6f3f5e963
 +  void FlushUnpinned(bool keep_dirty)
 +  {
 +    ever_dirty |= dirty;
++    u32 n = 0;
 +    for (u32 r = 0; r < 32; r++)
 +    {
 +      if (!((dirty & ~pinned) & (1u << r)))
@@ -3151,6 +3250,7 @@ index 0000000000..e6f3f5e963
 +      c.I32ConstU(m.ppc);
 +      c.LocalGet(L_GPR0 + r);
 +      c.I32Store(m.gpr + 4 * r);
++      n++;
 +    }
 +    if (!keep_dirty)
 +      dirty &= pinned;
@@ -3161,7 +3261,9 @@ index 0000000000..e6f3f5e963
 +      c.I32ConstU(m.ppc);
 +      c.LocalGet(L_PS0 + b);
 +      c.F64Store(PSOff(b >> 1, b & 1));
++      n++;
 +    }
++    ProfAdd(P_STORE, n);
 +    if (!keep_dirty)
 +      fdirty &= fpinned;
 +  }
@@ -3180,6 +3282,7 @@ index 0000000000..e6f3f5e963
 +    c.I32ConstU(m.ppc);
 +    c.I32Load(m.gpr + 4 * r);
 +    c.LocalSet(L_GPR0 + r);
++    ProfAdd(P_LOAD);
 +  }
 +
 +  u32 loaded = 0;
@@ -3363,6 +3466,7 @@ index 0000000000..e6f3f5e963
 +  bool FCached(u32 r, u32 half) const { return (floaded >> (2 * r + half)) & 1; }
 +  void FlushF(bool keep_dirty = false)
 +  {
++    u32 n = 0;
 +    for (u32 b = 0; b < 64; b++)
 +    {
 +      if (!((fdirty >> b) & 1))
@@ -3370,7 +3474,9 @@ index 0000000000..e6f3f5e963
 +      c.I32ConstU(m.ppc);
 +      c.LocalGet(L_PS0 + b);
 +      c.F64Store(PSOff(b >> 1, b & 1));
++      n++;
 +    }
++    ProfAdd(P_STORE, n);
 +    if (!keep_dirty)
 +      fdirty = 0;
 +  }
@@ -3385,6 +3491,7 @@ index 0000000000..e6f3f5e963
 +      c.F64Load(PSOff(r, h));
 +      c.LocalSet(L_PS0 + 2 * r + h);
 +      floaded |= 1ull << (2 * r + h);
++      ProfAdd(P_LOAD);
 +    }
 +  }
 +  // Re-read every cached FPR from PowerPCState (after an Interpreter call on
@@ -3398,6 +3505,7 @@ index 0000000000..e6f3f5e963
 +      c.I32ConstU(m.ppc);
 +      c.F64Load(PSOff(r, h));
 +      c.LocalSet(L_PS0 + 2 * r + h);
++      ProfAdd(P_LOAD);
 +    }
 +  }
 +  void PushPS(u32 r, u32 half)  // as f64
@@ -3410,6 +3518,7 @@ index 0000000000..e6f3f5e963
 +    }
 +    c.I32ConstU(m.ppc);
 +    c.F64Load(PSOff(r, half));
++    ProfAdd(P_LOAD);
 +  }
 +  void PushPSBits(u32 r, u32 half)  // as i64
 +  {
@@ -3422,6 +3531,7 @@ index 0000000000..e6f3f5e963
 +    }
 +    c.I32ConstU(m.ppc);
 +    c.I64Load(PSOff(r, half));
++    ProfAdd(P_LOAD);
 +  }
 +  void StorePSFromLocal(u32 r, u32 half, u32 local_f64)
 +  {
@@ -3437,6 +3547,7 @@ index 0000000000..e6f3f5e963
 +    c.I32ConstU(m.ppc);
 +    c.LocalGet(local_f64);
 +    c.F64Store(PSOff(r, half));
++    ProfAdd(P_STORE);
 +    if (FCached(r, half))
 +    {
 +      c.LocalGet(local_f64);
@@ -3458,6 +3569,7 @@ index 0000000000..e6f3f5e963
 +    c.I32ConstU(m.ppc);
 +    c.LocalGet(local_i64);
 +    c.I64Store(PSOff(r, half));
++    ProfAdd(P_STORE);
 +    if (FCached(r, half))
 +    {
 +      c.LocalGet(local_i64);
@@ -7301,6 +7413,7 @@ index 0000000000..e6f3f5e963
 +  s_exact_helpers = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXACT_HELPERS", 1) != 0;
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
++  s_aot_profile = WebGLDebugFlag("DOLPHIN_AOT_PROFILE", 0) != 0;
 +  s_psq_quant = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_QUANT", 1) != 0;
 +  s_exit_cache_on = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXITCACHE", 1) != 0;
 +  s_ret_cache_on = s_exit_cache_on && WebGLDebugFlag("DOLPHIN_WASM_JIT_RETCACHE", 1) != 0;
@@ -7416,8 +7529,12 @@ index 0000000000..e6f3f5e963
 +  emitter.pinned_written = pinned_written;
 +  emitter.fpinned = fn ? Emitter::FHalves(s_aot_fpin) : 0;
 +  emitter.fpinned_written = Emitter::FHalves(s_aot_fpin_written) & emitter.fpinned;
++  if (fn && s_aot_profile && !s_wasm_dry)
++    emitter.prof = AotProfNewRow(fn->lo, fn->hi, static_cast<u32>(members.size()));
 +  // DOLPHIN_WASM_JIT_EXIT_COUNT: ++counter at run time
 +  auto count_exit = [&](const char* name, bool full) {
++    if (name && std::strcmp(name, "callback: CheckIdle") != 0)
++      emitter.ProfAdd(P_SLOW);
 +    if (!s_exit_count || !name)
 +      return;
 +    const u32 a = static_cast<u32>(reinterpret_cast<uintptr_t>(ExitCounter(name, full)));
@@ -7578,6 +7695,7 @@ index 0000000000..e6f3f5e963
 +        c.If();
 +        emitter.FlushUnpinned(true);
 +        emitter.SyncInBranch();
++        emitter.ProfAdd(P_LOOP);
 +        c.Br(loop_depth + 1);
 +        c.End();
 +      }
@@ -7600,6 +7718,7 @@ index 0000000000..e6f3f5e963
 +        c.If();
 +        emitter.FlushUnpinned(true);
 +        emitter.SyncInBranch();
++        emitter.ProfAdd(P_DISPATCH);
 +        s_aot_jump_sites++;
 +        c.Br(loop_depth + 1 + fn_top_extra);
 +        c.End();
@@ -7610,6 +7729,9 @@ index 0000000000..e6f3f5e963
 +      // are (the fall-through keeps its state); a call tells it where it
 +      // returns to.
 +      emitter.Flush(true);
++      emitter.ProfAdd(P_LEAVE);
++      if (call)
++        emitter.ProfAdd(P_CALL);
 +      if (!s_wasm_dry)
 +        s_aot_cnt[call ? 6 : 7]++;  // compile time: exits flagged as calls / not
 +      c.I32ConstU(call && aot_calls ? ret_pc : 0);
@@ -7829,6 +7951,7 @@ index 0000000000..e6f3f5e963
 +    for (u32 r = 0; r < 32; r++)
 +      if ((emitter.fpinned >> (2 * r)) & 3)
 +        emitter.UseF(r);
++    emitter.ProfAdd(P_ENTRY);
 +    c.I32ConstU(ppc);
 +    c.I32Load(machine.pc);
 +    c.LocalSet(L_PC);
@@ -7865,6 +7988,11 @@ index 0000000000..e6f3f5e963
 +      emitter.Invalidate();
 +  }
 +  c.Loop();  // target of the tight-loop branch in end_block_inline
++  if (fn)
++  {
++    emitter.ProfAdd(P_BLOCK);
++    emitter.ProfAdd(P_INSN, bp->originalSize);
++  }
 +
 +  // ---- forward branches inside the block ----
 +  // A conditional branch that skips a few instructions ahead (beq over an
@@ -8509,6 +8637,7 @@ index 0000000000..e6f3f5e963
 +    emitter.floaded = emitter.fpinned;
 +    emitter.fdirty = emitter.fpinned & emitter.fpinned_written;
 +    emitter.Flush();
++    emitter.ProfAdd(P_LEAVE);
 +    c.I32Const(0);
 +    c.LocalSet(L_RET);
 +    c.Br(1);  // $leave
@@ -8637,6 +8766,7 @@ index 0000000000..e6f3f5e963
 +      for (u32 r = 0; r < 32; r++)
 +        if ((emitter.fpinned >> (2 * r)) & 3)
 +          emitter.UseF(r);
++      emitter.ProfAdd(P_RESUME);
 +      bump(3);  // resumed after a call
 +      c.LocalGet(L_RET);  // pc, as just checked
 +      c.LocalSet(L_PC);
@@ -8677,6 +8807,9 @@ index 0000000000..e6f3f5e963
 +  c.I32Const(0);  // not reached: every block ends in EndBlock
 +  s_aot_last_fused = emitter.ever_fused;
 +  s_aot_last_fwritten = emitter.ever_fwritten;
++  if (emitter.prof)
++    reinterpret_cast<AotProfRow*>(static_cast<uintptr_t>(emitter.prof))->bytes =
++        static_cast<u32>(c.bytes.size());
 +  out = std::move(c.bytes);
 +  return true;
 +}
@@ -9130,6 +9263,84 @@ index 0000000000..e6f3f5e963
 +  for (int i = 0; i < EXIT_SLOTS; i++)
 +    s_exit_hits[i] = 0;
 +  s_slow_where.clear();
++}
++
++// DOLPHIN_AOT_PROFILE=1: the counters, per function (recompiles of the same
++// function summed), most instructions first. EJS_emulator.Module.
++// _dolphin_aot_profile_report(n) prints the totals and the top n (default 60)
++// as lines a script can read back (scripts/traceprof.py joins them with a
++// trace's time per function).
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_aot_profile_report(int n)
++{
++  if (n <= 0)
++    n = 60;
++  struct Agg
++  {
++    u64 c[P_COUNT] = {};
++    u32 hi = 0, blocks = 0, bytes = 0, rows = 0;
++  };
++  std::map<u32, Agg> by;
++  const u32 rows = std::min<u32>(s_prof_n.load(), PROF_ROWS);
++  for (u32 i = 0; i < rows; i++)
++  {
++    const AotProfRow& r = s_prof_rows[i];
++    Agg& a = by[r.lo];
++    for (u32 k = 0; k < P_COUNT; k++)
++      a.c[k] += r.c[k];
++    a.hi = r.hi;
++    a.blocks = r.blocks;
++    a.bytes = r.bytes;
++    a.rows++;
++  }
++  Agg t;
++  for (const auto& [lo, a] : by)
++    for (u32 k = 0; k < P_COUNT; k++)
++      t.c[k] += a.c[k];
++  auto per = [](u64 a, u64 b) { return b ? static_cast<double>(a) / b : 0.0; };
++  std::string out = fmt::format(
++      "[aot profile] {} functions ({} compiles){}\n", by.size(), rows,
++      s_aot_profile ? "" : " -- counting is off: DOLPHIN_AOT_PROFILE=1");
++  out += fmt::format(
++      "  totals: {} instructions in {} blocks ({:.1f} per block), {} entries ({:.1f} blocks per entry)\n",
++      t.c[P_INSN], t.c[P_BLOCK], per(t.c[P_INSN], t.c[P_BLOCK]), t.c[P_ENTRY],
++      per(t.c[P_BLOCK], t.c[P_ENTRY]));
++  out += fmt::format(
++      "  blocks reached: own loop {:.1f}%, dispatch {:.1f}%, other (entry, fall-through, resume) {:.1f}%\n",
++      100 * per(t.c[P_LOOP], t.c[P_BLOCK]), 100 * per(t.c[P_DISPATCH], t.c[P_BLOCK]),
++      100 * per(t.c[P_BLOCK] - std::min(t.c[P_BLOCK], t.c[P_LOOP] + t.c[P_DISPATCH]), t.c[P_BLOCK]));
++  out += fmt::format(
++      "  leaves: {} ({} calls, {} resumed); register loads {:.1f}, stores {:.1f} per 100 instructions; "
++      "{:.1f} stores per leave; slow paths {:.2f} per 100 instructions\n",
++      t.c[P_LEAVE], t.c[P_CALL], t.c[P_RESUME], 100 * per(t.c[P_LOAD], t.c[P_INSN]),
++      100 * per(t.c[P_STORE], t.c[P_INSN]), per(t.c[P_STORE], t.c[P_LEAVE]),
++      100 * per(t.c[P_SLOW], t.c[P_INSN]));
++  std::vector<std::pair<u32, const Agg*>> order;
++  for (const auto& [lo, a] : by)
++    order.emplace_back(lo, &a);
++  std::sort(order.begin(), order.end(),
++            [](const auto& x, const auto& y) { return x.second->c[P_INSN] > y.second->c[P_INSN]; });
++  out += "  addr      insn%   insns/blk  blk/entry  loop%  disp%  ld/100  st/100  calls/entry  slow/100  blocks  bytes\n";
++  for (int k = 0; k < n && k < static_cast<int>(order.size()); k++)
++  {
++    const Agg& a = *order[k].second;
++    if (!a.c[P_INSN])
++      break;
++    out += fmt::format(
++        "  {:08x}  {:5.2f}  {:9.1f}  {:9.1f}  {:5.1f}  {:5.1f}  {:6.1f}  {:6.1f}  {:11.2f}  {:8.2f}  {:6}  {:5}\n",
++        order[k].first, 100 * per(a.c[P_INSN], t.c[P_INSN]), per(a.c[P_INSN], a.c[P_BLOCK]),
++        per(a.c[P_BLOCK], a.c[P_ENTRY]), 100 * per(a.c[P_LOOP], a.c[P_BLOCK]),
++        100 * per(a.c[P_DISPATCH], a.c[P_BLOCK]), 100 * per(a.c[P_LOAD], a.c[P_INSN]),
++        100 * per(a.c[P_STORE], a.c[P_INSN]), per(a.c[P_CALL], a.c[P_ENTRY]),
++        100 * per(a.c[P_SLOW], a.c[P_INSN]), a.blocks, a.bytes);
++  }
++  EM_ASM({ console.log(UTF8ToString($0)); }, out.c_str());
++}
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_aot_profile_reset()
++{
++  const u32 rows = std::min<u32>(s_prof_n.load(), PROF_ROWS);
++  for (u32 i = 0; i < rows; i++)
++    for (u32 k = 0; k < P_COUNT; k++)
++      s_prof_rows[i].c[k] = 0;
 +}
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE u32 dolphin_aot_counter(int i)
