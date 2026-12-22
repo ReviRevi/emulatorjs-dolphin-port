@@ -1672,3 +1672,23 @@ is a HID device, and WebHID reaches it.
   back → player 1 again, player back on the controller. All pass with
   mem2test (Wii mode); a Wii DOL has no Bluetooth stack, so what the game does
   with the remote is for the real-remote test.
+
+## Which Wii Remote the page remaps (2026-12-22)
+
+The website's Controller buttons has a layout per way of holding the emulated
+Wii Remote (upright, sideways, with a Nunchuk), since the core turns the same
+RetroPad input into a different remote button in each (Input.cpp). The page
+asks which is in play:
+
+- **Core: `dolphin_wiimote_device(port)`** (Input.cpp): 1 upright, 2 sideways,
+  3 Nunchuk, 4 Classic / Classic Pro, 5 GameCube controller, 6 real Wii
+  Remote, 0 nothing or not a Wii game; MotionPlus counts as the remote without
+  it. It can change once the game ID is known (`OnGameIdKnown`), so the page
+  asks again each second and re-applies when it does.
+- **Page (website `public/emu/player.html`, `remapNow` / `jlRemapSystem`):**
+  1-3 get the arcade's `wii` / `wiisw` / `wiinc` layouts, 5 and GameCube games
+  the `gamecube` one, 4 and 6 the stock buttons (a real remote is never
+  remapped). A core without the export: Wii games as before.
+- **Checked** with mem2test (with `dolphin_wiimote_default_device` upright,
+  sideways and nunchuk: 1, 2, 3, each layout applied) and fpbench (0, the
+  GameCube layout).

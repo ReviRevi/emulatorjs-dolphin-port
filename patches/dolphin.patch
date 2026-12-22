@@ -11475,7 +11475,7 @@ index 56b35c4312..cf40c73e54 100644
  void Host_Message(HostMessageID id)
  {
 diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
-index 4ced7bf525..e01966cbcc 100644
+index 4ced7bf525..3e1a71acc3 100644
 --- a/Source/Core/DolphinLibretro/Input.cpp
 +++ b/Source/Core/DolphinLibretro/Input.cpp
 @@ -19,6 +19,7 @@
@@ -11827,7 +11827,7 @@ index 4ced7bf525..e01966cbcc 100644
    }
  
    ControllerEmu::ControlGroup* wmOptions = wm->GetWiimoteGroup(WiimoteGroup::Options);
-@@ -1982,3 +2167,27 @@ void poll_microphone()
+@@ -1982,3 +2167,53 @@ void poll_microphone()
      }
    }
  }
@@ -11853,6 +11853,32 @@ index 4ced7bf525..e01966cbcc 100644
 +  if (port < 0 || port > 3 || !Core::System::GetInstance().IsWii())
 +    return -1;
 +  return Config::Get(Config::GetInfoForWiimoteSource(port)) == WiimoteSource::Real ? 1 : 0;
++}
++
++// For the page's controller remapping (player.html, applyControls): how
++// player `port` holds the emulated Wii Remote now, since the same RetroPad
++// input is a different Wii Remote button in each. 1 upright, 2 sideways,
++// 3 with a Nunchuk, 4 Classic Controller (or Pro), 5 a GameCube controller,
++// 6 a real Wii Remote, 0 nothing / not a Wii game. MotionPlus counts as the
++// same remote without it. Can change once the game ID is known
++// (OnGameIdKnown), so the page asks again.
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_wiimote_device(int port)
++{
++  if (port < 0 || port > 3 || !Core::System::GetInstance().IsWii())
++    return 0;
++  if (Config::Get(Config::GetInfoForWiimoteSource(port)) == WiimoteSource::Real)
++    return 6;
++  switch (wiimote_base_device(Libretro::Input::input_types[port]))
++  {
++  case RETRO_DEVICE_WIIMOTE: return 1;
++  case RETRO_DEVICE_WIIMOTE_SW: return 2;
++  case RETRO_DEVICE_WIIMOTE_NC: return 3;
++  case RETRO_DEVICE_WIIMOTE_CC:
++  case RETRO_DEVICE_WIIMOTE_CC_PRO: return 4;
++  case RETRO_DEVICE_GC_ON_WII: return 5;
++  case RETRO_DEVICE_REAL_WIIMOTE: return 6;
++  default: return 0;
++  }
 +}
 +#endif
 diff --git a/Source/Core/DolphinLibretro/Input.h b/Source/Core/DolphinLibretro/Input.h
