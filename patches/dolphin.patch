@@ -1,8 +1,24 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 2c03f99e05..2d0beae6ec 100644
+index 2c03f99e05..8c27e83703 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -800,7 +800,12 @@ if(ENABLE_CUBEB)
+@@ -510,7 +510,14 @@ if(LIBRETRO)
+   set(ENABLE_PULSEAUDIO OFF CACHE BOOL "" FORCE)
+   set(ENABLE_SDL OFF CACHE BOOL "" FORCE)
+   set(USE_DISCORD_PRESENCE OFF CACHE BOOL "" FORCE)
+-  set(USE_RETRO_ACHIEVEMENTS OFF CACHE BOOL "" FORCE)
++  # Achievements are the frontend's job in a libretro core, except in the
++  # web build (gc-core): EmulatorJS has none, so Dolphin's own client runs,
++  # its requests going through the page's site (Common/HttpRequest.cpp).
++  if(EMSCRIPTEN)
++    set(USE_RETRO_ACHIEVEMENTS ON CACHE BOOL "" FORCE)
++  else()
++    set(USE_RETRO_ACHIEVEMENTS OFF CACHE BOOL "" FORCE)
++  endif()
+   set(USE_UPNP OFF CACHE BOOL "" FORCE)
+   add_definitions(-D__LIBRETRO__)
+   check_and_add_flag(FPIC -fpic)
+@@ -800,7 +807,12 @@ if(ENABLE_CUBEB)
    add_definitions(-DHAVE_CUBEB)
  endif()
  
@@ -16,7 +32,7 @@ index 2c03f99e05..2d0beae6ec 100644
    dolphin_find_optional_system_library(LibUSB Externals/libusb)
    add_definitions(-D__LIBUSB__)
  endif()
-@@ -821,7 +826,9 @@ dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
+@@ -821,7 +833,9 @@ dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
  
  dolphin_find_optional_system_library(CURL Externals/curl)
  
@@ -11089,7 +11105,7 @@ index 4aa4f140d1..bbb9eaf72e 100644
  unsigned int GetRetroSampleRate();
  unsigned int GetActiveSampleRate();
 diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
-index 6cee24f86a..80184ea904 100644
+index 6cee24f86a..71b5dedaa2 100644
 --- a/Source/Core/DolphinLibretro/Boot.cpp
 +++ b/Source/Core/DolphinLibretro/Boot.cpp
 @@ -1,3 +1,5 @@
@@ -11108,7 +11124,59 @@ index 6cee24f86a..80184ea904 100644
  #include "Core/System.h"
  #include "DolphinLibretro/Audio.h"
  #include "DolphinLibretro/Input.h"
-@@ -210,6 +215,11 @@ static void SetRegionFreeFallback(const BootParameters& boot_params)
+@@ -44,6 +49,51 @@
+ #include "VideoCommon/Resources/CustomResourceManager.h"
+ #include "VideoCommon/Fifo.h"
+ #include "VideoCommon/OnScreenDisplay.h"
++#if defined(__EMSCRIPTEN__) && defined(USE_RETRO_ACHIEVEMENTS)
++#include <emscripten.h>
++#include <emscripten/threading.h>
++#include "Core/AchievementManager.h"
++#include "Core/Config/AchievementSettings.h"
++
++// RetroAchievements in the web build (docs/achievements.md): the page sets
++// DOLPHIN_RA_USER (the player's RetroAchievements username) and
++// DOLPHIN_RA_HOST (the arcade service's proxy) before the core starts. The
++// token is a placeholder: the proxy puts the player's own in (it's kept with
++// their arcade account, never in the page). Casual (softcore) only.
++EM_JS(int, dolphin_ra_param, (const char* name, char* buf, int len), {
++  var v = globalThis[UTF8ToString(name >>> 0)];
++  if (typeof v !== "string" || !v || v.length >= len) return 0;
++  for (var i = 0; i < v.length; i++) {
++    var c = v.charCodeAt(i);
++    if (c < 32 || c > 126) return 0;
++    HEAPU8[(buf >>> 0) + i] = c;
++  }
++  HEAPU8[(buf >>> 0) + v.length] = 0;
++  return v.length;
++});
++static void StartWebAchievements()
++{
++  if (!emscripten_is_main_runtime_thread())
++    return;
++  char user[64], host[256];
++  if (dolphin_ra_param("DOLPHIN_RA_USER", user, sizeof(user)) <= 0 ||
++      dolphin_ra_param("DOLPHIN_RA_HOST", host, sizeof(host)) <= 0)
++    return;
++  Config::SetBase(Config::RA_ENABLED, true);
++  Config::SetBase(Config::RA_USERNAME, std::string(user));
++  Config::SetBase(Config::RA_API_TOKEN, std::string("ARCADE"));
++  Config::SetBase(Config::RA_HOST_URL, std::string(host));
++  Config::SetBase(Config::RA_HARDCORE_ENABLED, false);
++  Config::SetBase(Config::RA_ENCORE_ENABLED, false);
++  Config::SetBase(Config::RA_SPECTATOR_ENABLED, false);
++  Config::SetBase(Config::RA_UNOFFICIAL_ENABLED, false);
++  Config::SetBase(Config::RA_DISCORD_PRESENCE_ENABLED, false);
++  Config::SetBase(Config::RA_PROGRESS_ENABLED, true);
++  Config::SetBase(Config::RA_LEADERBOARD_TRACKER_ENABLED, true);
++  Config::SetBase(Config::RA_CHALLENGE_INDICATORS_ENABLED, true);
++  AchievementManager::GetInstance().Init(nullptr);
++}
++#endif
+ 
+ namespace fs = std::filesystem;
+ 
+@@ -210,6 +260,11 @@ static void SetRegionFreeFallback(const BootParameters& boot_params)
  
  bool retro_load_game(const struct retro_game_info* game)
  {
@@ -11120,7 +11188,7 @@ index 6cee24f86a..80184ea904 100644
    Libretro::ResetDiskControlState();
  
    const char* save_dir = NULL;
-@@ -328,6 +338,22 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -328,6 +383,22 @@ bool retro_load_game(const struct retro_game_info* game)
      Config::SetBase(Config::MAIN_GBA_ROM_PATHS[Config::GBPLAYER_GBA_INDEX], std::string{});
    }
  
@@ -11143,7 +11211,7 @@ index 6cee24f86a..80184ea904 100644
  #endif
  
    Discord::SetDiscordPresenceEnabled(false);
-@@ -388,7 +414,7 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -388,7 +459,7 @@ bool retro_load_game(const struct retro_game_info* game)
              core::CPU_CORE,
              static_cast<int>(PowerPC::DefaultCPUCore()))));
  
@@ -11152,7 +11220,7 @@ index 6cee24f86a..80184ea904 100644
    Config::SetBase(Config::MAIN_FASTMEM, false);
    Config::SetBase(Config::MAIN_FASTMEM_ARENA, false);
  #else
-@@ -404,8 +430,19 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -404,8 +475,19 @@ bool retro_load_game(const struct retro_game_info* game)
                       Libretro::GetOption<bool>(audio::DSP_HLE, /*def=*/true));
  
    // dual core (true) or single core (false)
@@ -11172,7 +11240,7 @@ index 6cee24f86a..80184ea904 100644
  
    // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
    Config::SetBase(Config::MAIN_SYNC_GPU,
-@@ -565,6 +602,10 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -565,6 +647,10 @@ bool retro_load_game(const struct retro_game_info* game)
                        gfx_enhancements::GFX_ENHANCE_OUTPUT_RESAMPLING,
                          static_cast<int>(OutputResamplingMode::Default))));
  
@@ -11183,7 +11251,7 @@ index 6cee24f86a..80184ea904 100644
    Config::SetBase(Config::GFX_ENHANCE_FORCE_TRUE_COLOR,
                            Libretro::GetOption<bool>(gfx_enhancements::FORCE_TRUE_COLOR,
                                                      /*def=*/true));
-@@ -785,6 +826,18 @@ bool retro_load_game(const struct retro_game_info* game)
+@@ -785,6 +871,18 @@ bool retro_load_game(const struct retro_game_info* game)
  
    const bool disc_based_games_boot_to_wii_menu = Libretro::GetOption<bool>(Libretro::Options::core::DISC_BASED_GAMES_BOOT_TO_WII_MENU, false);
    std::unique_ptr<BootParameters> boot_params = BootParameters::GenerateFromFile(normalized_game_paths);
@@ -11202,7 +11270,17 @@ index 6cee24f86a..80184ea904 100644
  
    if (disc_based_games_boot_to_wii_menu)
    {
-@@ -872,9 +925,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
+@@ -813,6 +911,9 @@ bool retro_load_game(const struct retro_game_info* game)
+   if (boot_params)
+     Libretro::SetRegionFreeFallback(*boot_params);
+ 
++#if defined(__EMSCRIPTEN__) && defined(USE_RETRO_ACHIEVEMENTS)
++  StartWebAchievements();
++#endif
+   if (!BootManager::BootCore(Core::System::GetInstance(), std::move(boot_params), wsi))
+   {
+     ERROR_LOG_FMT(BOOT, "Could not boot {}", game->path);
+@@ -872,9 +973,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
    return retro_load_game(gc_slot);
  }
  
@@ -12034,7 +12112,7 @@ index ec40f3c8ba..32ef69c744 100644
  bool UsesVRMotion(unsigned port);
  // Accelerometer in m/s^2 and gyroscope in rad/s about the remote's axes (+X left, +Y back,
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..592c89b38b 100644
+index 97ba667a1e..c83bda4d31 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,13 @@
@@ -12071,7 +12149,17 @@ index 97ba667a1e..592c89b38b 100644
  #include "DolphinLibretro/Audio.h"
  #include "DolphinLibretro/Input.h"
  #include "DolphinLibretro/Common/Options.h"
-@@ -149,6 +163,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
+@@ -52,6 +66,9 @@
+ #include "VideoCommon/VideoConfig.h"
+ #include "VideoCommon/Widescreen.h"
+ #include "Core/Boot/Boot.h"
++#ifdef USE_RETRO_ACHIEVEMENTS
++#include "Core/AchievementManager.h"
++#endif
+ 
+ #ifdef PERF_TEST
+ static struct retro_perf_callback perf_cb;
+@@ -149,6 +166,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
  
  void retro_init(void)
  {
@@ -12084,7 +12172,7 @@ index 97ba667a1e..592c89b38b 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +262,450 @@ void retro_reset(void)
+@@ -242,8 +265,494 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -12405,6 +12493,50 @@ index 97ba667a1e..592c89b38b 100644
 +
 +// Ends a pipelined frame the CPU thread is still running (before save states,
 +// unloading, ...), so those see the CPU parked at a frame boundary as before.
++// RetroAchievements (docs/achievements.md): what happened since the page last
++// asked (a JSON array), and where things stand (JSON). "[]" / "{}" without
++// achievements in this build.
++extern "C" EMSCRIPTEN_KEEPALIVE const char* dolphin_ra_events()
++{
++  static std::string out;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  out = AchievementManager::GetInstance().WebTakeEvents();
++#else
++  out = "[]";
++#endif
++  return out.c_str();
++}
++// The web build's requests (Common/HttpRequest.cpp), for checking from the
++// page: "client=<RetroAchievements requests made> sent=<sent> last=<status> note".
++extern std::atomic<int> g_web_http_sent;
++extern std::atomic<int> g_web_http_last;
++extern char g_web_http_note[160];
++#ifdef USE_RETRO_ACHIEVEMENTS
++extern std::atomic<int> g_web_ra_requests;
++#endif
++extern "C" EMSCRIPTEN_KEEPALIVE const char* dolphin_http_stats()
++{
++  static char out[256];
++#ifdef USE_RETRO_ACHIEVEMENTS
++  const int client = g_web_ra_requests.load();
++#else
++  const int client = -1;
++#endif
++  std::snprintf(out, sizeof(out), "client=%d sent=%d last=%d %s", client, g_web_http_sent.load(),
++                g_web_http_last.load(), g_web_http_note);
++  return out;
++}
++extern "C" EMSCRIPTEN_KEEPALIVE const char* dolphin_ra_summary()
++{
++  static std::string out;
++#ifdef USE_RETRO_ACHIEVEMENTS
++  out = AchievementManager::GetInstance().WebSummary();
++#else
++  out = "{}";
++#endif
++  return out.c_str();
++}
++
 +extern "C" void LibretroFinishFrameInFlight()
 +{
 +  if (!s_frame_in_flight)
@@ -12535,7 +12667,7 @@ index 97ba667a1e..592c89b38b 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -371,6 +833,9 @@ void retro_run(void)
+@@ -371,6 +880,9 @@ void retro_run(void)
    {
      g_Config.iEFBScale = Libretro::Options::GetCached<int>(
        Libretro::Options::gfx_settings::EFB_SCALE);
@@ -12545,7 +12677,7 @@ index 97ba667a1e..592c89b38b 100644
  
      unsigned cmd = RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO;
      if (Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_D3D11 ||
-@@ -492,6 +957,27 @@ void retro_run(void)
+@@ -492,6 +1004,27 @@ void retro_run(void)
    if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES))
      Config::SetBase(Config::GFX_HACK_SKIP_DUPLICATE_XFBS, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES, true));
  
@@ -12573,7 +12705,7 @@ index 97ba667a1e..592c89b38b 100644
    if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::EFB_SCALED_COPY))
      Config::SetBase(Config::GFX_HACK_COPY_EFB_SCALED, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::EFB_SCALED_COPY, true));
  
-@@ -541,43 +1027,164 @@ void retro_run(void)
+@@ -541,43 +1074,164 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -12647,11 +12779,11 @@ index 97ba667a1e..592c89b38b 100644
 +#ifdef __EMSCRIPTEN__
 +    const bool timed = DynamicClock::BeforeSingleFrame();
 +    const double frame_t0 = emscripten_get_now();
-+    system.GetCPU().RunSingleFrame();
+     system.GetCPU().RunSingleFrame();
 +    if (timed)
 +      DynamicClock::Sample(emscripten_get_now() - frame_t0);
 +#else
-     system.GetCPU().RunSingleFrame();
++    system.GetCPU().RunSingleFrame();
 +#endif
    }
  
@@ -12752,7 +12884,7 @@ index 97ba667a1e..592c89b38b 100644
    return size;
  }
  
-@@ -586,27 +1193,12 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +1240,12 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -12785,7 +12917,7 @@ index 97ba667a1e..592c89b38b 100644
    return true;
  }
  
-@@ -615,27 +1207,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +1254,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -18513,3 +18645,510 @@ index e16015491b..44ad0b2387 100644
    bool bSupportsMultithreading = false;
    bool bSupportsGPUTextureDecoding = false;
    bool bSupportsST3CTextures = false;
+diff --git a/Source/Core/Common/HttpRequest.cpp b/Source/Core/Common/HttpRequest.cpp
+index 94a466434a..6b5a42524b 100644
+--- a/Source/Core/Common/HttpRequest.cpp
++++ b/Source/Core/Common/HttpRequest.cpp
+@@ -7,7 +7,17 @@
+ #include <cstddef>
+ #include <mutex>
+ 
++#ifdef __EMSCRIPTEN__
++#include <cctype>
++#include <cstdlib>
++#include <emscripten.h>
++#include <emscripten/threading.h>
++#include <atomic>
++#include <cstdio>
++#include <fmt/format.h>
++#else
+ #include <curl/curl.h>
++#endif
+ 
+ #include "Common/Logging/Log.h"
+ #include "Common/ScopeGuard.h"
+@@ -15,6 +25,137 @@
+ 
+ namespace Common
+ {
++#ifdef __EMSCRIPTEN__
++// The web build (__EMSCRIPTEN__, the gc-core port): no sockets, so a request
++// is a synchronous XMLHttpRequest from the calling thread, which has to be a
++// worker (Dolphin's own work queues, e.g. AchievementManager's); on the main
++// thread it fails rather than freeze the page. Only the page's own site:
++// the arcade service forwards what needs to go further (its RetroAchievements
++// proxy, which also names the client). Headers browsers won't let a page set
++// (User-Agent) are left out.
++EM_JS(int, dolphin_http_sync,
++      (const char* method, const char* url, const char* headers, const u8* body, int body_len,
++       int timeout_ms, u8** out, int* out_len),
++      {
++        try {
++          var u = new URL(UTF8ToString(url >>> 0), self.location.href);
++          if (u.origin !== self.location.origin) {
++            console.warn('[http] not this site, not sent: ' + u.origin + u.pathname);
++            return -2;
++          }
++          var x = new XMLHttpRequest();
++          x.open(UTF8ToString(method >>> 0), u.href, false);
++          x.responseType = 'arraybuffer';
++          if (timeout_ms > 0) x.timeout = timeout_ms;
++          x.setRequestHeader('X-Arcade', '1');
++          var hs = UTF8ToString(headers >>> 0).split('\n');
++          for (var i = 0; i < hs.length; i++) {
++            var c = hs[i].indexOf(':');
++            if (c > 0) { try { x.setRequestHeader(hs[i].slice(0, c), hs[i].slice(c + 1)); } catch (e) {} }
++          }
++          var data = body_len > 0 ? HEAPU8.slice(body >>> 0, (body >>> 0) + body_len) : null;
++          x.send(data);
++          if (x.status < 200 || x.status >= 300) console.warn('[http] ' + u.pathname + ': ' + x.status);
++          var bytes = new Uint8Array(x.response || new ArrayBuffer(0));
++          var p = _malloc(Math.max(1, bytes.length));
++          HEAPU8.set(bytes, p >>> 0);
++          HEAPU32[(out >>> 0) >> 2] = p;
++          HEAP32[(out_len >>> 0) >> 2] = bytes.length;
++          return x.status;
++        } catch (e) {
++          console.warn('[http] request failed: ' + e);
++          return -1;
++        }
++      });
++
++}  // namespace Common
++// What the web build's requests did (dolphin_http_stats, Main.cpp): how many,
++// the last status, and the last failure's note.
++std::atomic<int> g_web_http_sent{0};
++std::atomic<int> g_web_http_last{0};
++char g_web_http_note[160];
++namespace Common
++{
++class HttpRequest::Impl final
++{
++public:
++  enum class Method
++  {
++    GET,
++    POST,
++  };
++
++  explicit Impl(std::chrono::milliseconds timeout_ms, ProgressCallback)
++      : m_timeout_ms(static_cast<int>(timeout_ms.count()))
++  {
++  }
++  bool IsValid() const { return true; }
++  std::string GetHeaderValue(std::string_view) const { return {}; }
++  void SetCookies(const std::string&) {}
++  void UseIPv4() {}
++  void FollowRedirects(long) {}
++  s32 GetLastResponseCode() { return m_code; }
++  std::string EscapeComponent(const std::string& string)
++  {
++    std::string out;
++    for (const unsigned char c : string)
++    {
++      if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
++        out += static_cast<char>(c);
++      else
++        out += fmt::format("%{:02X}", c);
++    }
++    return out;
++  }
++  Response Fetch(const std::string& url, Method method, const Headers& headers, const u8* payload,
++                 size_t size, AllowedReturnCodes codes = AllowedReturnCodes::Ok_Only,
++                 std::span<Multiform> multiform = {})
++  {
++    m_code = 0;
++    if (emscripten_is_main_runtime_thread() || !multiform.empty())
++    {
++      std::snprintf(g_web_http_note, sizeof(g_web_http_note), "refused (%s): %.100s",
++                    emscripten_is_main_runtime_thread() ? "main thread" : "multiform", url.c_str());
++      return {};
++    }
++    g_web_http_sent++;
++    std::string hs;
++    for (const auto& [name, value] : headers)
++    {
++      if (value)
++        hs += name + ":" + *value + "\n";
++    }
++    u8* out = nullptr;
++    int out_len = 0;
++    const int status = dolphin_http_sync(method == Method::POST ? "POST" : "GET", url.c_str(),
++                                         hs.c_str(), payload, static_cast<int>(size), m_timeout_ms,
++                                         &out, &out_len);
++    Response response;
++    if (out)
++    {
++      if (status > 0)
++        response = std::vector<u8>(out, out + out_len);
++      std::free(out);
++    }
++    g_web_http_last = status;
++    if (status <= 0 || status >= 300)
++      std::snprintf(g_web_http_note, sizeof(g_web_http_note), "%d: %.140s", status, url.c_str());
++    if (status <= 0)
++    {
++      WARN_LOG_FMT(COMMON, "HTTP request to {} failed ({})", url, status);
++      return {};
++    }
++    m_code = status;
++    if (codes == AllowedReturnCodes::Ok_Only && (status < 200 || status >= 300))
++      return {};
++    return response;
++  }
++
++private:
++  int m_timeout_ms;
++  s32 m_code = 0;
++};
++#else
+ class HttpRequest::Impl final
+ {
+ public:
+@@ -47,6 +188,7 @@ private:
+   std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> m_curl{nullptr, curl_easy_cleanup};
+   std::string m_error_string;
+ };
++#endif  // __EMSCRIPTEN__
+ 
+ HttpRequest::HttpRequest(std::chrono::milliseconds timeout_ms, ProgressCallback callback)
+     : m_impl(std::make_unique<Impl>(timeout_ms, std::move(callback)))
+@@ -109,6 +251,14 @@ HttpRequest::Response HttpRequest::Post(const std::string& url, std::string_view
+                        reinterpret_cast<const u8*>(payload.data()), payload.size(), codes);
+ }
+ 
++HttpRequest::Response HttpRequest::PostMultiform(const std::string& url,
++                                                 std::span<Multiform> multiform,
++                                                 const Headers& headers, AllowedReturnCodes codes)
++{
++  return m_impl->Fetch(url, Impl::Method::POST, headers, nullptr, 0, codes, multiform);
++}
++
++#ifndef __EMSCRIPTEN__
+ int HttpRequest::Impl::CurlProgressCallback(Impl* impl, curl_off_t dltotal, curl_off_t dlnow,
+                                             curl_off_t ultotal, curl_off_t ulnow)
+ {
+@@ -171,13 +321,6 @@ void HttpRequest::Impl::UseIPv4()
+   curl_easy_setopt(m_curl.get(), CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+ }
+ 
+-HttpRequest::Response HttpRequest::PostMultiform(const std::string& url,
+-                                                 std::span<Multiform> multiform,
+-                                                 const Headers& headers, AllowedReturnCodes codes)
+-{
+-  return m_impl->Fetch(url, Impl::Method::POST, headers, nullptr, 0, codes, multiform);
+-}
+-
+ void HttpRequest::Impl::FollowRedirects(long max)
+ {
+   curl_easy_setopt(m_curl.get(), CURLOPT_FOLLOWLOCATION, 1);
+@@ -307,4 +450,5 @@ HttpRequest::Response HttpRequest::Impl::Fetch(const std::string& url, Method me
+ 
+   return buffer;
+ }
++#endif  // !__EMSCRIPTEN__
+ }  // namespace Common
+diff --git a/Source/Core/Core/AchievementManager.cpp b/Source/Core/Core/AchievementManager.cpp
+index ec0fee2059..bf89d8c24d 100644
+--- a/Source/Core/Core/AchievementManager.cpp
++++ b/Source/Core/Core/AchievementManager.cpp
+@@ -55,6 +55,95 @@ static const Common::HttpRequest::Headers USER_AGENT_HEADER = {
+     {"User-Agent", Common::GetUserAgentStr()}};
+ #endif  // ANDROID
+ 
++#ifdef __EMSCRIPTEN__
++std::atomic<int> g_web_ra_requests{0};  // requests the client made (dolphin_http_stats)
++// The web build's view for the page (WebTakeEvents, WebSummary; Main.cpp's
++// dolphin_ra_events / dolphin_ra_summary): the page shows unlocks and the
++// achievement list itself (badges by name, through the arcade's proxy).
++namespace
++{
++std::mutex s_web_mutex;
++std::vector<std::string> s_web_events;
++void WebEvent(picojson::object o)
++{
++  std::lock_guard lg{s_web_mutex};
++  if (s_web_events.size() < 200)
++    s_web_events.push_back(picojson::value(std::move(o)).serialize());
++}
++picojson::object WebAchievement(const rc_client_achievement_t* a)
++{
++  picojson::object o;
++  if (!a)
++    return o;
++  o["id"] = picojson::value(static_cast<double>(a->id));
++  o["title"] = picojson::value(a->title ? a->title : "");
++  o["description"] = picojson::value(a->description ? a->description : "");
++  o["points"] = picojson::value(static_cast<double>(a->points));
++  o["badge"] = picojson::value(std::string(a->badge_name));
++  o["unlocked"] = picojson::value((a->unlocked & RC_CLIENT_ACHIEVEMENT_UNLOCKED_SOFTCORE) != 0);
++  o["unlockedAt"] = picojson::value(static_cast<double>(a->unlock_time));
++  o["progress"] = picojson::value(std::string(a->measured_progress));
++  o["percent"] = picojson::value(static_cast<double>(a->measured_percent));
++  o["rarity"] = picojson::value(static_cast<double>(a->rarity));
++  return o;
++}
++void WebReportEvent(const rc_client_event_t* event)
++{
++  picojson::object o;
++  switch (event->type)
++  {
++  case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
++    o["type"] = picojson::value("unlock");
++    o["achievement"] = picojson::value(WebAchievement(event->achievement));
++    break;
++  case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_SHOW:
++  case RC_CLIENT_EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_UPDATE:
++    o["type"] = picojson::value("progress");
++    o["achievement"] = picojson::value(WebAchievement(event->achievement));
++    break;
++  case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW:
++  case RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_HIDE:
++    o["type"] = picojson::value("challenge");
++    o["show"] = picojson::value(event->type == RC_CLIENT_EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW);
++    o["achievement"] = picojson::value(WebAchievement(event->achievement));
++    break;
++  case RC_CLIENT_EVENT_LEADERBOARD_STARTED:
++  case RC_CLIENT_EVENT_LEADERBOARD_FAILED:
++  case RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED:
++    o["type"] = picojson::value("leaderboard");
++    o["state"] = picojson::value(event->type == RC_CLIENT_EVENT_LEADERBOARD_STARTED ? "started" :
++                                 event->type == RC_CLIENT_EVENT_LEADERBOARD_FAILED  ? "failed" :
++                                                                                      "submitted");
++    if (event->leaderboard)
++    {
++      o["title"] = picojson::value(event->leaderboard->title ? event->leaderboard->title : "");
++      o["description"] =
++          picojson::value(event->leaderboard->description ? event->leaderboard->description : "");
++      o["value"] =
++          picojson::value(event->leaderboard->tracker_value ? event->leaderboard->tracker_value : "");
++    }
++    break;
++  case RC_CLIENT_EVENT_GAME_COMPLETED:
++    o["type"] = picojson::value("mastered");
++    break;
++  case RC_CLIENT_EVENT_SERVER_ERROR:
++    o["type"] = picojson::value("error");
++    if (event->server_error)
++    {
++      o["message"] = picojson::value(event->server_error->error_message ?
++                                         event->server_error->error_message :
++                                         "");
++      o["api"] = picojson::value(event->server_error->api ? event->server_error->api : "");
++    }
++    break;
++  default:
++    return;
++  }
++  WebEvent(std::move(o));
++}
++}  // namespace
++#endif  // __EMSCRIPTEN__
++
+ AchievementManager& AchievementManager::GetInstance()
+ {
+   static AchievementManager s_instance;
+@@ -754,8 +843,27 @@ void AchievementManager::DoState(PointerWrap& p)
+ 
+ void AchievementManager::CloseGame()
+ {
++#ifdef __EMSCRIPTEN__
++  // The web build signs in just before booting (DolphinLibretro/Boot.cpp), and
++  // boot closes the game twice (BootManager, the game ID arriving) while that
++  // sign-in is still on its way: emptying the queue then would drop it (and
++  // rcheevos would wait for it for ever). With no game's achievements loaded
++  // there's nothing of a game to drop, so keep what's queued; rcheevos makes a
++  // game's load wait for the sign-in.
++  bool drop_queued;
++  {
++    std::lock_guard lg{m_lock};
++    drop_queued = m_client && rc_client_get_game_info(m_client);
++  }
++  if (drop_queued)
++  {
++    m_queue.Cancel();
++    m_image_queue.Cancel();
++  }
++#else
+   m_queue.Cancel();
+   m_image_queue.Cancel();
++#endif
+   {
+     std::lock_guard lg{m_lock};
+     m_active_challenges.clear();
+@@ -929,6 +1037,17 @@ void AchievementManager::LoginCallback(int result, const char* error_message, rc
+                                        void* userdata)
+ {
+   auto& instance = AchievementManager::GetInstance();
++#ifdef __EMSCRIPTEN__
++  {
++    picojson::object o;
++    o["type"] = picojson::value("login");
++    o["ok"] = picojson::value(result == RC_OK);
++    o["result"] = picojson::value(static_cast<double>(result));
++    if (error_message)
++      o["error"] = picojson::value(error_message);
++    WebEvent(std::move(o));
++  }
++#endif
+   if (result != RC_OK)
+   {
+     WARN_LOG_FMT(ACHIEVEMENTS, "Failed to login {} to RetroAchievements server.",
+@@ -1009,6 +1128,20 @@ void AchievementManager::LeaderboardEntriesCallback(int result, const char* erro
+ void AchievementManager::LoadGameCallback(int result, const char* error_message,
+                                           rc_client_t* client, void* userdata)
+ {
++#ifdef __EMSCRIPTEN__
++  {
++    picojson::object o;
++    o["type"] = picojson::value("game");
++    o["result"] = picojson::value(static_cast<double>(result));
++    const rc_client_game_t* g = result == RC_OK ? rc_client_get_game_info(client) : nullptr;
++    o["ok"] = picojson::value(g != nullptr && g->id != 0);
++    if (g && g->title)
++      o["title"] = picojson::value(g->title);
++    if (error_message)
++      o["error"] = picojson::value(error_message);
++    WebEvent(std::move(o));
++  }
++#endif
+   auto& instance = AchievementManager::GetInstance();
+   instance.m_loading_volume.reset(nullptr);
+   if (result == RC_API_FAILURE)
+@@ -1308,6 +1441,10 @@ void AchievementManager::Request(const rc_api_request_t* request,
+                                  rc_client_server_callback_t callback, void* callback_data,
+                                  rc_client_t* client)
+ {
++#ifdef __EMSCRIPTEN__
++  extern std::atomic<int> g_web_ra_requests;
++  g_web_ra_requests++;
++#endif
+   std::string url = request->url;
+   std::string post_data = request->post_data;
+   AchievementManager::GetInstance().m_queue.Push(
+@@ -1365,7 +1502,14 @@ void AchievementManager::FetchBadge(AchievementManager::Badge* badge, u32 badge_
+                                     AchievementManager::BadgeNameFunction function,
+                                     UpdatedItems callback_data)
+ {
+-  if (!m_client || !HasAPIToken())
++#ifdef __EMSCRIPTEN__
++  // The web build: the page shows badges (through the arcade's proxy), so none
++  // are fetched here.
++  constexpr bool skip_badges = true;
++#else
++  constexpr bool skip_badges = false;
++#endif
++  if (!m_client || !HasAPIToken() || skip_badges)
+   {
+     update_event.Trigger(callback_data);
+     if (m_display_welcome_message && badge_type == RC_IMAGE_TYPE_GAME)
+@@ -1455,8 +1599,75 @@ void AchievementManager::FetchBadge(AchievementManager::Badge* badge, u32 badge_
+   });
+ }
+ 
++#ifdef __EMSCRIPTEN__
++
++std::string AchievementManager::WebTakeEvents()
++{
++  std::vector<std::string> events;
++  {
++    std::lock_guard lg{s_web_mutex};
++    events.swap(s_web_events);
++  }
++  std::string out = "[";
++  for (size_t i = 0; i < events.size(); i++)
++    out += (i ? "," : "") + events[i];
++  return out + "]";
++}
++
++std::string AchievementManager::WebSummary()
++{
++  std::lock_guard lg{m_lock};
++  picojson::object o;
++  o["enabled"] = picojson::value(m_client != nullptr);
++  if (!m_client)
++    return picojson::value(o).serialize();
++  if (const rc_client_user_t* user = rc_client_get_user_info(m_client))
++  {
++    picojson::object u;
++    u["name"] = picojson::value(user->display_name ? user->display_name : "");
++    u["score"] = picojson::value(static_cast<double>(user->score_softcore));
++    o["user"] = picojson::value(u);
++  }
++  const rc_client_game_t* game = rc_client_get_game_info(m_client);
++  if (game && game->id)
++  {
++    picojson::object g;
++    g["id"] = picojson::value(static_cast<double>(game->id));
++    g["title"] = picojson::value(game->title ? game->title : "");
++    g["badge"] = picojson::value(game->badge_name ? game->badge_name : "");
++    rc_client_user_game_summary_t sum{};
++    rc_client_get_user_game_summary(m_client, &sum);
++    g["total"] = picojson::value(static_cast<double>(sum.num_core_achievements));
++    g["unlocked"] = picojson::value(static_cast<double>(sum.num_unlocked_achievements));
++    g["points"] = picojson::value(static_cast<double>(sum.points_core));
++    g["pointsUnlocked"] = picojson::value(static_cast<double>(sum.points_unlocked));
++    char rp[256] = {};
++    rc_client_get_rich_presence_message(m_client, rp, sizeof(rp));
++    g["presence"] = picojson::value(std::string(rp));
++    picojson::array list;
++    if (rc_client_achievement_list_t* l = rc_client_create_achievement_list(
++            m_client, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE,
++            RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE))
++    {
++      for (uint32_t b = 0; b < l->num_buckets; b++)
++      {
++        for (uint32_t i = 0; i < l->buckets[b].num_achievements; i++)
++          list.push_back(picojson::value(WebAchievement(l->buckets[b].achievements[i])));
++      }
++      rc_client_destroy_achievement_list(l);
++    }
++    g["achievements"] = picojson::value(list);
++    o["game"] = picojson::value(g);
++  }
++  return picojson::value(o).serialize();
++}
++#endif  // __EMSCRIPTEN__
++
+ void AchievementManager::EventHandler(const rc_client_event_t* event, rc_client_t* client)
+ {
++#ifdef __EMSCRIPTEN__
++  WebReportEvent(event);
++#endif
+   switch (event->type)
+   {
+   case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
+diff --git a/Source/Core/Core/AchievementManager.h b/Source/Core/Core/AchievementManager.h
+index 74f26b9ec7..0aaea5e5e0 100644
+--- a/Source/Core/Core/AchievementManager.h
++++ b/Source/Core/Core/AchievementManager.h
+@@ -133,6 +133,13 @@ public:
+ 
+   std::recursive_mutex& GetLock();
+   bool IsHardcoreModeActive() const;
++#ifdef __EMSCRIPTEN__
++  // The web build (gc-core): what happened since the page last asked (a JSON
++  // array: unlocks, progress, leaderboards, sign-in and game load results),
++  // and where things stand (JSON: the player, the game, its achievements).
++  std::string WebTakeEvents();
++  std::string WebSummary();
++#endif
+ 
+   void FilterApprovedPatches(std::vector<PatchEngine::Patch>& patches, std::string_view game_id,
+                              u16 revision) const;
+diff --git a/Source/Core/DolphinLibretro/Log.cpp b/Source/Core/DolphinLibretro/Log.cpp
+index 1a1915cd1d..f68d8ff815 100644
+--- a/Source/Core/DolphinLibretro/Log.cpp
++++ b/Source/Core/DolphinLibretro/Log.cpp
+@@ -55,6 +55,11 @@ LogListener::LogListener(retro_log_printf_t log) : m_log(log)
+         Libretro::Options::GetCached<int>(
+             Libretro::Options::main_interface::LOG_LEVEL, static_cast<int>(Common::Log::LogLevel::LINFO))));
+ 
++#ifdef __EMSCRIPTEN__
++  // RetroAchievements (the web build's own client): its sign-in, game and
++  // request messages, as for the other parts below.
++  Common::Log::LogManager::GetInstance()->SetEnable(Common::Log::LogType::ACHIEVEMENTS, true);
++#endif
+   Common::Log::LogManager::GetInstance()->SetEnable(
+     Common::Log::LogType::BOOT,
+     Libretro::Options::GetCached<bool>(Libretro::Options::main_interface::LOG_BOOT, true));

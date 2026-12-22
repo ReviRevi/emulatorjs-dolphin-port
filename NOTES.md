@@ -1736,3 +1736,20 @@ whole canvas, so the cursor moved a third further than the mouse vertically.
   from the middle as the mouse. `dolphin_video_info(3)` reports the
   picture's aspect (thousandths, `Libretro::frame_aspect`); the page scales
   left/right by (4/3) / aspect and shapes the arcade's screen to it.
+
+## RetroAchievements (branch achievements, 2026-12-22)
+
+The web build runs Dolphin's own RetroAchievements client (docs/achievements.md):
+`USE_RETRO_ACHIEVEMENTS` on for EMSCRIPTEN (libretro builds turn it off),
+`Common/HttpRequest.cpp` gets a web version (a synchronous XMLHttpRequest from the
+calling worker, this site only, `X-Arcade: 1`), `DolphinLibretro/Boot.cpp` starts it from
+the page's `DOLPHIN_RA_USER` / `DOLPHIN_RA_HOST` (casual, a placeholder token the arcade's
+proxy swaps), and `Main.cpp` exports `dolphin_ra_events`, `dolphin_ra_summary` and
+`dolphin_http_stats`. Badges aren't fetched in the core (the page has them).
+
+- Found by `dolphin_http_stats`: the sign-in was queued (`client=1`) but never sent
+  (`sent=0`): boot's `CloseGame` emptied the queue. Now it only does with a game loaded.
+- Checked (arcade harness, colorbars.dol, a fake arcade API): the sign-in reaches the
+  proxy as a POST with `X-Arcade: 1`, as the linked username with the placeholder token;
+  the summary then has the player and their points. A `.dol` loads no achievements
+  (Dolphin hashes discs only), so a game's set and unlocks need a real disc.
