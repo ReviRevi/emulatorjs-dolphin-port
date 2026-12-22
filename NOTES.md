@@ -1731,3 +1731,8 @@ whole canvas, so the cursor moved a third further than the mouse vertically.
 - **Checked** with mem2test in the arcade: canvas (0.5, 0.5) reads 0/0,
   (0.75, 0.5) 500/0, the edges ±1000, (0.5, 0.25) 0/500 (the old way read
   0/666 there).
+- **Widescreen:** the pointer's 25° across fits a 4:3 picture; in a 16:9
+  game (Super Mario Galaxy, measured from photos) the cursor went 4/3 as far
+  from the middle as the mouse. `dolphin_video_info(3)` reports the
+  picture's aspect (thousandths, `Libretro::frame_aspect`); the page scales
+  left/right by (4/3) / aspect and shapes the arcade's screen to it.
