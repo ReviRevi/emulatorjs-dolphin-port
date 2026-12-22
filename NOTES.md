@@ -1692,3 +1692,23 @@ asks which is in play:
 - **Checked** with mem2test (with `dolphin_wiimote_default_device` upright,
   sideways and nunchuk: 1, 2, 3, each layout applied) and fpbench (0, the
   GameCube layout).
+
+## Memory card writes on demand (2026-12-22)
+
+The arcade fingerprints a game's save files when it takes a resume state, so
+a state only goes back in on top of the save it was taken with (website
+`saveGuard.js`). Dolphin writes a GCI folder memory card to its files only
+after the game has been quiet for a second (`GCMemcardDirectory::FlushThread`),
+while the state already holds the card (`DoState` keeps the saves), so a state
+taken within that second was fingerprinted with the old files and later
+looked older than the save.
+
+- **Core: `dolphin_flush_memcards()`** (DolphinLibretro/Main.cpp): both slots'
+  pending writes now, through `MemoryCardBase::FlushNow` (a no-op except
+  `GCMemcardDirectory`, which runs `FlushToFile` under its own write lock,
+  only when save data is writable). GameCube games only. Emulation untouched.
+- **Page:** the arcade calls it before writing out saves (`flushSaves`, which
+  runs before every state) and before an upload (`cloudPush`). A core without
+  it: as before.
+- **Checked:** fpbench and mem2test call it 20 times mid-game (0.1 ms; the
+  game keeps running, no errors).

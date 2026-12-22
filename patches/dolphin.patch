@@ -1016,6 +1016,36 @@ index fbd4a1604c..212797aca9 100644
      NetworkRef m_network_ref;
      std::thread m_read_thread;
      Common::Flag m_read_enabled;
+diff --git a/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.cpp b/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.cpp
+index 73ff1d616c..c2462dfb43 100644
+--- a/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.cpp
++++ b/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.cpp
+@@ -495,6 +495,12 @@ void CEXIMemoryCard::TransferByte(u8& byte)
+   DEBUG_LOG_FMT(EXPANSIONINTERFACE, "EXI MEMCARD: < {:02x}", byte);
+ }
+ 
++void CEXIMemoryCard::FlushNow()
++{
++  if (m_memory_card)
++    m_memory_card->FlushNow();
++}
++
+ void CEXIMemoryCard::DoState(PointerWrap& p)
+ {
+   // for movie sync, we need to save/load memory card contents (and other data) in savestates.
+diff --git a/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.h b/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.h
+index db9c013671..f0f17f409c 100644
+--- a/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.h
++++ b/Source/Core/Core/HW/EXI/EXI_DeviceMemoryCard.h
+@@ -54,6 +54,8 @@ public:
+   void DoState(PointerWrap& p) override;
+   void DMARead(u32 addr, u32 size) override;
+   void DMAWrite(u32 addr, u32 size) override;
++  // The card's pending writes to its host files now (MemoryCardBase::FlushNow).
++  void FlushNow();
+ 
+   // CoreTiming events need to be registered during boot since CoreTiming is DoState()-ed
+   // before ExpansionInterface so we'll lose the save stated events if the callbacks are
 diff --git a/Source/Core/Core/HW/GBACore.cpp b/Source/Core/Core/HW/GBACore.cpp
 index 98d2f4557f..363656396c 100644
 --- a/Source/Core/Core/HW/GBACore.cpp
@@ -2059,6 +2089,49 @@ index 0000000000..8f22f0af81
 +  int m_linked_frames = 0;
 +};
 +}  // namespace HW::GBA
+diff --git a/Source/Core/Core/HW/GCMemcard/GCMemcardBase.h b/Source/Core/Core/HW/GCMemcard/GCMemcardBase.h
+index 5805b90560..88b662ea03 100644
+--- a/Source/Core/Core/HW/GCMemcard/GCMemcardBase.h
++++ b/Source/Core/Core/HW/GCMemcard/GCMemcardBase.h
+@@ -23,6 +23,9 @@ public:
+   virtual void ClearBlock(u32 address) = 0;
+   virtual void ClearAll() = 0;
+   virtual void DoState(PointerWrap& p) = 0;
++  // Write what the game has saved to the host files now, not after the
++  // flush thread's quiet second (the arcade's resume states fingerprint them).
++  virtual void FlushNow() {}
+   u32 GetCardId() const { return m_nintendo_card_id; }
+ 
+ protected:
+diff --git a/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.cpp b/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.cpp
+index 1228b2a94f..4345b3d985 100644
+--- a/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.cpp
++++ b/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.cpp
+@@ -631,6 +631,12 @@ bool GCMemcardDirectory::SetUsedBlocks(int save_index)
+   return true;
+ }
+ 
++void GCMemcardDirectory::FlushNow()
++{
++  if (Config::Get(Config::SESSION_SAVE_DATA_WRITABLE))
++    FlushToFile();
++}
++
+ void GCMemcardDirectory::FlushToFile()
+ {
+   std::unique_lock l(m_write_mutex);
+diff --git a/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.h b/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.h
+index 27e45b317d..a632614ba1 100644
+--- a/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.h
++++ b/Source/Core/Core/HW/GCMemcard/GCMemcardDirectory.h
+@@ -34,6 +34,7 @@ public:
+   static std::vector<std::string> GetFileNamesForGameID(const std::string& directory,
+                                                         const std::string& game_id);
+   void FlushToFile();
++  void FlushNow() override;
+   void FlushThread();
+   s32 Read(u32 src_address, s32 length, u8* dest_address) override;
+   s32 Write(u32 dest_address, s32 length, const u8* src_address) override;
 diff --git a/Source/Core/Core/HW/WiimoteReal/IOWebHID.cpp b/Source/Core/Core/HW/WiimoteReal/IOWebHID.cpp
 new file mode 100644
 index 0000000000..1a3b5a1116
@@ -11896,7 +11969,7 @@ index ec40f3c8ba..32ef69c744 100644
  bool UsesVRMotion(unsigned port);
  // Accelerometer in m/s^2 and gyroscope in rad/s about the remote's axes (+X left, +Y back,
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..38e44ba708 100644
+index 97ba667a1e..ade092816f 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,13 @@
@@ -11923,7 +11996,17 @@ index 97ba667a1e..38e44ba708 100644
  #include "Core/GeckoCode.h"
  #include "Core/GeckoCodeConfig.h"
  #include "Core/HW/CPU.h"
-@@ -149,6 +160,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
+@@ -36,6 +47,9 @@
+ #include "Core/PatchEngine.h"
+ #include "Core/State.h"
+ #include "Core/System.h"
++#include "Core/HW/EXI/EXI.h"
++#include "Core/HW/EXI/EXI_Device.h"
++#include "Core/HW/EXI/EXI_DeviceMemoryCard.h"
+ #include "DolphinLibretro/Audio.h"
+ #include "DolphinLibretro/Input.h"
+ #include "DolphinLibretro/Common/Options.h"
+@@ -149,6 +163,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
  
  void retro_init(void)
  {
@@ -11936,7 +12019,7 @@ index 97ba667a1e..38e44ba708 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +259,429 @@ void retro_reset(void)
+@@ -242,8 +262,447 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -12234,6 +12317,24 @@ index 97ba667a1e..38e44ba708 100644
 +  return 100;
 +}
 +
++// The memory cards' pending writes to their files now (the arcade, before it
++// takes a resume state: it fingerprints the game's save files, and Dolphin
++// otherwise writes a GCI folder card only after a quiet second, so a state
++// taken right after an in-game save looked older than that save). GameCube
++// games only; the emulation is untouched.
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_flush_memcards()
++{
++  Core::System& system = Core::System::GetInstance();
++  if (!Core::IsRunning(system) || system.IsWii())
++    return;
++  for (auto slot : {ExpansionInterface::Slot::A, ExpansionInterface::Slot::B})
++  {
++    auto* dev = system.GetExpansionInterface().GetDevice(slot);
++    if (dev && dev->m_device_type == ExpansionInterface::EXIDeviceType::MemoryCard)
++      static_cast<ExpansionInterface::CEXIMemoryCard*>(dev)->FlushNow();
++  }
++}
++
 +// Ends a pipelined frame the CPU thread is still running (before save states,
 +// unloading, ...), so those see the CPU parked at a frame boundary as before.
 +extern "C" void LibretroFinishFrameInFlight()
@@ -12366,7 +12467,7 @@ index 97ba667a1e..38e44ba708 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -371,6 +809,9 @@ void retro_run(void)
+@@ -371,6 +830,9 @@ void retro_run(void)
    {
      g_Config.iEFBScale = Libretro::Options::GetCached<int>(
        Libretro::Options::gfx_settings::EFB_SCALE);
@@ -12376,7 +12477,7 @@ index 97ba667a1e..38e44ba708 100644
  
      unsigned cmd = RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO;
      if (Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_D3D11 ||
-@@ -492,6 +933,27 @@ void retro_run(void)
+@@ -492,6 +954,27 @@ void retro_run(void)
    if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES))
      Config::SetBase(Config::GFX_HACK_SKIP_DUPLICATE_XFBS, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES, true));
  
@@ -12404,7 +12505,7 @@ index 97ba667a1e..38e44ba708 100644
    if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::EFB_SCALED_COPY))
      Config::SetBase(Config::GFX_HACK_COPY_EFB_SCALED, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::EFB_SCALED_COPY, true));
  
-@@ -541,43 +1003,164 @@ void retro_run(void)
+@@ -541,43 +1024,164 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -12583,7 +12684,7 @@ index 97ba667a1e..38e44ba708 100644
    return size;
  }
  
-@@ -586,27 +1169,12 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +1190,12 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -12616,7 +12717,7 @@ index 97ba667a1e..38e44ba708 100644
    return true;
  }
  
-@@ -615,27 +1183,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +1204,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
