@@ -1712,3 +1712,22 @@ looked older than the save.
   it: as before.
 - **Checked:** fpbench and mem2test call it 20 times mid-game (0.1 ms; the
   game keeps running, no errors).
+
+## The Wii pointer from the page (2026-12-22)
+
+The arcade aims the Wii Remote with the mouse or a finger. The page used to
+send mouse events to the emulator's canvas, which RetroArch maps into its
+pointer through its own idea of the viewport: it assumed a 16:9 Wii picture
+has bars inside the 4:3 canvas, but the core stretches the picture over the
+whole canvas, so the cursor moved a third further than the mouse vertically.
+
+- **Core: `dolphin_aim(port, x, y)`** (Input.cpp): where the player points on
+  the game's picture, -1..1 across and down; the pointer device's first
+  index reads it instead of the frontend's pointer (NaN for x lets go).
+  **`dolphin_aim_read(port, axis)`**: what the Wii Remote's Point group reads,
+  in thousandths (tests).
+- **Page:** `jlAim.point` calls it in Wii games, along with desktop Dolphin's
+  pointer calibration (bar above the TV, 10 cm, 25° yaw, 20° pitch).
+- **Checked** with mem2test in the arcade: canvas (0.5, 0.5) reads 0/0,
+  (0.75, 0.5) 500/0, the edges ±1000, (0.5, 0.25) 0/500 (the old way read
+  0/666 there).
