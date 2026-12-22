@@ -12352,7 +12352,7 @@ index ec40f3c8ba..32ef69c744 100644
  bool UsesVRMotion(unsigned port);
  // Accelerometer in m/s^2 and gyroscope in rad/s about the remote's axes (+X left, +Y back,
 diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
-index 97ba667a1e..ade092816f 100644
+index 97ba667a1e..592c89b38b 100644
 --- a/Source/Core/DolphinLibretro/Main.cpp
 +++ b/Source/Core/DolphinLibretro/Main.cpp
 @@ -1,4 +1,13 @@
@@ -12402,7 +12402,7 @@ index 97ba667a1e..ade092816f 100644
    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
    Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
  
-@@ -242,8 +262,447 @@ void retro_reset(void)
+@@ -242,8 +262,450 @@ void retro_reset(void)
    Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
  }
  
@@ -12674,7 +12674,7 @@ index 97ba667a1e..ade092816f 100644
 +
 +// What the graphics backend can do, for the arcade's video settings test:
 +// 0 the most MSAA samples it supports (1: none), 1 the internal resolution
-+// now (EFB scale), 2 whether it's WebGPU.
++// now (EFB scale), 2 whether it's WebGPU, 3 the picture's aspect (thousandths).
 +extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_video_info(int what)
 +{
 +  switch (what)
@@ -12688,6 +12688,9 @@ index 97ba667a1e..ade092816f 100644
 +  }
 +  case 1: return g_Config.iEFBScale;
 +  case 2: return Config::Get(Config::MAIN_GFX_BACKEND) == "WebGPU" ? 1 : 0;
++  // The picture's aspect ratio now, in thousandths (1333 for 4:3, 1778 for a
++  // widescreen game): the arcade shapes its screen to it.
++  case 3: return static_cast<int>(std::lround(Libretro::frame_aspect * 1000.0));
 +  }
 +  return -1;
 +}
@@ -12850,7 +12853,7 @@ index 97ba667a1e..ade092816f 100644
    Libretro::Input::InitSensors();
    Libretro::Options::CheckForUpdatedVariables();
    Libretro::FrameTiming::CheckForFastForwarding();
-@@ -371,6 +830,9 @@ void retro_run(void)
+@@ -371,6 +833,9 @@ void retro_run(void)
    {
      g_Config.iEFBScale = Libretro::Options::GetCached<int>(
        Libretro::Options::gfx_settings::EFB_SCALE);
@@ -12860,7 +12863,7 @@ index 97ba667a1e..ade092816f 100644
  
      unsigned cmd = RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO;
      if (Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_D3D11 ||
-@@ -492,6 +954,27 @@ void retro_run(void)
+@@ -492,6 +957,27 @@ void retro_run(void)
    if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES))
      Config::SetBase(Config::GFX_HACK_SKIP_DUPLICATE_XFBS, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::SKIP_DUPE_FRAMES, true));
  
@@ -12888,7 +12891,7 @@ index 97ba667a1e..ade092816f 100644
    if (Libretro::Options::IsUpdated(Libretro::Options::gfx_hacks::EFB_SCALED_COPY))
      Config::SetBase(Config::GFX_HACK_COPY_EFB_SCALED, Libretro::Options::GetCached<bool>(Libretro::Options::gfx_hacks::EFB_SCALED_COPY, true));
  
-@@ -541,43 +1024,164 @@ void retro_run(void)
+@@ -541,43 +1027,164 @@ void retro_run(void)
    RETRO_PERFORMANCE_INIT(dolphin_main_func);
    RETRO_PERFORMANCE_START(dolphin_main_func);
  
@@ -13067,7 +13070,7 @@ index 97ba667a1e..ade092816f 100644
    return size;
  }
  
-@@ -586,27 +1190,12 @@ bool retro_serialize(void* data, size_t size)
+@@ -586,27 +1193,12 @@ bool retro_serialize(void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
@@ -13100,7 +13103,7 @@ index 97ba667a1e..ade092816f 100644
    return true;
  }
  
-@@ -615,27 +1204,10 @@ bool retro_unserialize(const void* data, size_t size)
+@@ -615,27 +1207,10 @@ bool retro_unserialize(const void* data, size_t size)
    Core::System& system = Core::System::GetInstance();
    if (!Core::IsRunning(system))
      return false;
