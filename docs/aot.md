@@ -74,7 +74,9 @@ goes to the arcade's servers.
 - `dolphin_aot` core option (the arcade's prompt sets it).
 - `DOLPHIN_AOT=0/1` overrides it; `DOLPHIN_AOT_PIN=0` keeps the function
   compiler but flushes registers at every block like the block JIT (A/B of
-  the register part alone); `DOLPHIN_AOT_BUDGET_MB`.
+  the register part alone); `DOLPHIN_AOT_BUDGET_MB`;
+  `DOLPHIN_AOT_PRECISE_WB=0` and `DOLPHIN_AOT_KNOWN_FALLTHROUGH=0` (precise
+  write-back, below); `DOLPHIN_AOT_FLOWDBG=1` prints each jump it can't place.
 - `Module.dolphinAotStats()`: functions found / compiled, blocks, wasm bytes,
   time, entries and internal jumps.
 
@@ -668,3 +670,45 @@ this commit's core against main's (on main, the commit before; with
 ENV_FLAGS, this core with and without them), split over BENCH_SHARDS pods.
 Slower turns the stage yellow, never the build: the website still deploys.
 The numbers go on the build's description.
+
+## Fortune Street codegen, step 1: precise write-back (2026-12-21)
+
+Before, every block of a function started out assuming that every pinned
+register the function ever writes was dirty, so each leave (a call, a return,
+out of time) stored all of them. Now pass 1 (the dry, unpinned one) records
+per block which registers it writes and where each of its exits can go, and a
+small solver works out, per block, which registers may be dirty on arrival
+(the union over the jumps into it). Pass 2 starts each block with that set.
+
+Where the next block isn't known at compile time, it records what is known:
+- a block ending in a conditional `bc` goes to its target or falls through
+  (both recorded);
+- after the not-taken side of an in-block conditional exit, npc is the
+  fall-through (`DOLPHIN_AOT_KNOWN_FALLTHROUGH`);
+- a conditional `bclr`/`bcctr` may fall through, and a `blr` may land after
+  one of the function's calls *into itself*. These are checked at run time:
+  going there keeps the registers in their locals, anywhere else in the
+  function writes everything back first.
+
+Only calls into the same function count as return points. Counting every
+call's return point made the 120-calls-per-entry function 80003608 worse
+(83 → 141 stores per 100 instructions), since its own final `blr` then
+seemed to reach all of them.
+
+fsbench, register stores per 100 instructions (checksum unchanged):
+
+| | before | after |
+|---|---|---|
+| overall | 94.1 | 56.5 |
+| 80003608 (37% of instructions) | 175.2 | 83.0 |
+| 8000435c | 56.5 | 54.3 |
+| 80003c54 | 48.9 | 35.4 |
+| 80003110 | 4.1 | 1.5 |
+| 800041f0 | 58.0 | 33.6 |
+
+Every other function is unchanged. Code shrinks too (80003608 100 → 74 KB,
+80003110 65 → 50 KB). Speed: +0.5% on fsbench here (A/B of the switches on
+one core), within this sandbox's noise. Stores aren't what fsbench waits on:
+61% of its blocks are still reached through the dispatcher, and half its
+leaves are calls. Those are the next steps (precise loads, then leaf inlining
+and direct branches), and they build on this dataflow.

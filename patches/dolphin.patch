@@ -2861,10 +2861,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..96f0c498b8
+index 0000000000..131085ac8e
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,7445 @@
+@@ -0,0 +1,7666 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3622,9 +3622,30 @@ index 0000000000..96f0c498b8
 +  }
 +  void MarkPinnedDirty()
 +  {
-+    dirty |= pinned & pinned_written & loaded;
-+    fdirty |= fpinned & fpinned_written & floaded;
++    dirty |= pinned & dirty_bound & loaded;
++    fdirty |= fpinned & fdirty_bound & floaded;
 +  }
++  // Precise write-back (DOLPHIN_AOT_PRECISE_WB): which pinned registers may
++  // differ from PowerPCState in the block being emitted. entry_dirty: on
++  // arrival (changed by a block that can jump here, and not written back
++  // since); dirty_bound: anywhere in it (that, plus what the block writes).
++  // Without the analysis both are pinned_written, as before.
++  u32 entry_dirty = 0, dirty_bound = 0;
++  u64 fentry_dirty = 0, fdirty_bound = 0;
++  void PreciseBounds(u32 entry, u32 bound, u64 fentry, u64 fbound)
++  {
++    entry_dirty = entry;
++    dirty_bound = bound;
++    fentry_dirty = fentry;
++    fdirty_bound = fbound;
++  }
++  void DefaultBounds()
++  {
++    entry_dirty = dirty_bound = pinned_written;
++    fentry_dirty = fdirty_bound = fpinned_written;
++  }
++  // FPRs written in the block being emitted (pass 1 collects them per block).
++  u32 blk_fwritten = 0;
 +  // Write back the registers (GPRs and FPR halves) that aren't pinned.
 +  void FlushUnpinned(bool keep_dirty)
 +  {
@@ -3659,9 +3680,9 @@ index 0000000000..96f0c498b8
 +  void EnterPinned()
 +  {
 +    loaded = pinned;
-+    dirty = pinned & pinned_written;
++    dirty = pinned & entry_dirty;
 +    floaded = fpinned;
-+    fdirty = fpinned & fpinned_written;
++    fdirty = fpinned & fentry_dirty;
 +  }
 +  // Reload r from PowerPCState into its local (it stays marked loaded).
 +  void Reload(u32 r)
@@ -3924,6 +3945,7 @@ index 0000000000..96f0c498b8
 +  {
 +    ever_fused |= 1u << r;
 +    ever_fwritten |= 1u << r;
++    blk_fwritten |= 1u << r;
 +    if (fdefer && FCached(r, half))
 +    {
 +      c.LocalGet(local_f64);
@@ -3945,6 +3967,7 @@ index 0000000000..96f0c498b8
 +  {
 +    ever_fused |= 1u << r;
 +    ever_fwritten |= 1u << r;
++    blk_fwritten |= 1u << r;
 +    if (fdefer && FCached(r, half))
 +    {
 +      c.LocalGet(local_i64);
@@ -7641,6 +7664,82 @@ index 0000000000..96f0c498b8
 +// FPRs pinned in the function being compiled (set by AotCompile for the real
 +// pass), and the ones the last EmitWasmCode used / wrote (the sizing pass).
 +u32 s_aot_fpin = 0, s_aot_fpin_written = 0;
++
++// Precise write-back (DOLPHIN_AOT_PRECISE_WB, docs/aot.md): which pinned
++// registers may differ from PowerPCState at the start of each block of a
++// function, instead of "everything the function writes anywhere". Pass 1
++// (unpinned) records each block's writes and the blocks it jumps to inside
++// the function with registers in their locals; AotFlowSolve propagates the
++// writes along those jumps to a fixed point; pass 2 starts each block from
++// its set. A jump whose target isn't known at compile time writes back
++// first, so it adds nothing to any block's set.
++bool s_precise_wb = true;
++// After a conditional branch's taken path has left, the block's EndBlock
++// knows npc: the fall-through (DOLPHIN_AOT_KNOWN_FALLTHROUGH).
++bool s_known_fallthrough = true;
++struct AotFlow
++{
++  bool collect = false;              // pass 1 is filling it
++  bool ready = false;                // solved: pass 2 may use it
++  std::vector<u32> w;                // per block: GPRs it writes
++  std::vector<u32> fw;               // per block: FPRs it writes (registers)
++  std::vector<std::vector<u32>> to;  // per block: addresses it jumps to (registers in place)
++  std::vector<u32> din;              // per block: GPRs maybe dirty on arrival
++  std::vector<u64> fdin;             // per block: FPR halves maybe dirty on arrival
++  std::vector<u8> ret;               // per block: may return (blr) into the function
++  std::vector<u32> rets;             // return points of the function's own calls
++};
++AotFlow s_aot_flow;
++
++// din[b] = the union, over every jump p -> b recorded in pass 1, of
++// din[p] | w[p]; to a fixed point (sets only grow, so it ends). Function
++// entry and the return from a call reload every pinned register: nothing is
++// dirty there, so they add nothing.
++// starts: each block's address (the function's blocks, in emission order);
++// [lo, hi): the function's range.
++void AotFlowSolve(const std::vector<u32>& starts, u32 lo, u32 hi)
++{
++  AotFlow& f = s_aot_flow;
++  const size_t n = starts.size();
++  if (f.w.size() != n || f.to.size() != n)
++    return;
++  std::vector<int> at((hi - lo) / 4, -1);
++  for (size_t i = 0; i < n; i++)
++    at[(starts[i] - lo) / 4] = static_cast<int>(i);
++  std::vector<std::vector<int>> succ(n);
++  for (size_t i = 0; i < n; i++)
++    for (const u32 a : f.to[i])
++      if (a >= lo && a < hi && ((a - lo) & 3) == 0 && at[(a - lo) / 4] >= 0)
++        succ[i].push_back(at[(a - lo) / 4]);
++  // A return may land on any return point of a call made here (pass 2
++  // checks at run time that it did; elsewhere it writes back).
++  for (size_t i = 0; i < n; i++)
++    if (i < f.ret.size() && f.ret[i])
++      for (const u32 a : f.rets)
++        if (a >= lo && a < hi && ((a - lo) & 3) == 0 && at[(a - lo) / 4] >= 0)
++          succ[i].push_back(at[(a - lo) / 4]);
++  f.din.assign(n, 0);
++  f.fdin.assign(n, 0);
++  for (bool changed = true; changed;)
++  {
++    changed = false;
++    for (size_t i = 0; i < n; i++)
++    {
++      const u32 out = f.din[i] | f.w[i];
++      const u64 fout = f.fdin[i] | Emitter::FHalves(f.fw[i]);
++      for (const int t : succ[i])
++      {
++        if ((f.din[t] | out) != f.din[t] || (f.fdin[t] | fout) != f.fdin[t])
++        {
++          f.din[t] |= out;
++          f.fdin[t] |= fout;
++          changed = true;
++        }
++      }
++    }
++  }
++  f.ready = true;
++}
 +u32 s_aot_last_fused = 0, s_aot_last_fwritten = 0;
 +bool AotMemCalls()
 +{
@@ -7801,6 +7900,8 @@ index 0000000000..96f0c498b8
 +  s_lean_fallback = WebGLDebugFlag("DOLPHIN_WASM_JIT_LEAN_FALLBACK", 1) != 0;
 +  s_exit_count = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXIT_COUNT", 0) != 0;
 +  s_aot_profile = WebGLDebugFlag("DOLPHIN_AOT_PROFILE", 0) != 0;
++  s_precise_wb = WebGLDebugFlag("DOLPHIN_AOT_PRECISE_WB", 1) != 0;
++  s_known_fallthrough = WebGLDebugFlag("DOLPHIN_AOT_KNOWN_FALLTHROUGH", 1) != 0;
 +  s_psq_quant = WebGLDebugFlag("DOLPHIN_WASM_JIT_PSQ_QUANT", 1) != 0;
 +  s_exit_cache_on = WebGLDebugFlag("DOLPHIN_WASM_JIT_EXITCACHE", 1) != 0;
 +  s_ret_cache_on = s_exit_cache_on && WebGLDebugFlag("DOLPHIN_WASM_JIT_RETCACHE", 1) != 0;
@@ -7918,6 +8019,19 @@ index 0000000000..96f0c498b8
 +  emitter.fpinned_written = Emitter::FHalves(s_aot_fpin_written) & emitter.fpinned;
 +  if (fn && s_aot_profile && !s_wasm_dry)
 +    emitter.prof = AotProfNewRow(fn->lo, fn->hi, static_cast<u32>(members.size()));
++  // Precise write-back (s_aot_flow): pass 1 collects, pass 2 uses.
++  emitter.DefaultBounds();
++  const bool flow_collect = fn && s_aot_flow.collect;
++  const bool flow_use = fn && pinned && s_aot_flow.ready && s_aot_flow.din.size() == members.size();
++  if (flow_collect)
++  {
++    s_aot_flow.w.assign(members.size(), 0);
++    s_aot_flow.fw.assign(members.size(), 0);
++    s_aot_flow.to.assign(members.size(), {});
++    s_aot_flow.ret.assign(members.size(), 0);
++    s_aot_flow.rets.clear();
++  }
++  size_t cur_mi = 0;  // the block being emitted (function mode)
 +  // DOLPHIN_WASM_JIT_EXIT_COUNT: ++counter at run time
 +  auto count_exit = [&](const char* name, bool full) {
 +    if (name && std::strcmp(name, "callback: CheckIdle") != 0)
@@ -8005,10 +8119,30 @@ index 0000000000..96f0c498b8
 +  static const bool aot_calls = WebGLDebugFlag("DOLPHIN_AOT_CALLS", 1) != 0;
 +  auto end_block_inline = [&](const EndBlockOperands<false>& op, u32 loop_depth = 0,
 +                              bool in_branch = false, int kind = 0, u32 ret_pc = 0,
-+                              bool call = false, std::optional<u32> known = std::nullopt) {
++                              bool call = false, std::optional<u32> known = std::nullopt,
++                              std::optional<u32> edge = std::nullopt,
++                              std::optional<u32> edge2 = std::nullopt, bool ret = false) {
 +    // `known`: npc as a compile-time constant (after an unconditional `b` or
 +    // a cut-off block), already in npc. Then pc doesn't need reloading and
 +    // where to go is decided here instead of compared at run time.
++    // `edge`: where npc is sure to point although the code still compares at
++    // run time (a conditional branch's taken path), for the write-back
++    // analysis only. `edge2`: a second place npc may point (a block ending
++    // in a conditional branch goes to its target or falls through).
++    const std::optional<u32> to_addr = known ? known : edge;
++    if (flow_collect)
++    {
++      s_aot_flow.to[cur_mi].push_back(to_addr ? *to_addr : bp->effectiveAddress);
++      if (!known && edge2)
++        s_aot_flow.to[cur_mi].push_back(*edge2);
++      if (!known && ret)
++        s_aot_flow.ret[cur_mi] = 1;
++      // Only calls into this function come back to it through one of its
++      // own returns (others come back through a resume).
++      if (call && to_addr && *to_addr - fn->lo < fn->hi - fn->lo &&
++          ret_pc - fn->lo < fn->hi - fn->lo)
++        s_aot_flow.rets.push_back(ret_pc);
++    }
 +    if (!s_known_npc)
 +      known.reset();
 +    if (!fn)
@@ -8103,7 +8237,39 @@ index 0000000000..96f0c498b8
 +          c.I32And();
 +        }
 +        c.If();
-+        emitter.FlushUnpinned(true);
++        // Precise write-back: a block not known here gets memory up to date
++        // (its set was worked out without this jump).
++        if (flow_use && !to_addr && (edge2 || (ret && !s_aot_flow.rets.empty())))
++        {
++          // Not known, but some of the places it may go are (a conditional
++          // return or bcctr falls through; a return lands after one of the
++          // function's own calls): registers stay put when going to one of
++          // them, which pass 1 recorded; anywhere else gets memory current.
++          std::vector<u32> cands;
++          if (edge2)
++            cands.push_back(*edge2);
++          if (ret)
++            for (const u32 a : s_aot_flow.rets)
++              if (std::find(cands.begin(), cands.end(), a) == cands.end())
++                cands.push_back(a);
++          for (size_t k = 0; k < cands.size(); k++)
++          {
++            c.LocalGet(L_PC);
++            c.I32ConstU(cands[k]);
++            c.I32Ne();
++            if (k)
++              c.I32And();
++          }
++          c.If();
++          emitter.Flush(true);
++          c.Else();
++          emitter.FlushUnpinned(true);
++          c.End();
++        }
++        else if (flow_use && !to_addr)
++          emitter.Flush(true);
++        else
++          emitter.FlushUnpinned(true);
 +        emitter.SyncInBranch();
 +        emitter.ProfAdd(P_DISPATCH);
 +        s_aot_jump_sites++;
@@ -8369,6 +8535,18 @@ index 0000000000..96f0c498b8
 +  {
 +    c.End();  // $b<mi>
 +    fn_top_extra = static_cast<u32>(nmem - mi) + 1;
++    cur_mi = mi;
++    if (flow_use)
++    {
++      const u32 din = s_aot_flow.din[mi];
++      emitter.PreciseBounds(din, din | s_aot_flow.w[mi], s_aot_flow.fdin[mi],
++                            s_aot_flow.fdin[mi] | Emitter::FHalves(s_aot_flow.fw[mi]));
++    }
++    if (flow_collect)
++    {
++      emitter.ever_dirty = 0;  // this block's writes from here (`written` adds up every block's)
++      emitter.blk_fwritten = 0;
++    }
 +    if (emitter.AnyPinned())
 +      emitter.EnterPinned();
 +    else
@@ -8833,10 +9011,26 @@ index 0000000000..96f0c498b8
 +      size = sizeof(EndBlockOperands<false>);
 +      if ((bp->feature_flags & FEATURE_FLAG_PERFMON) == 0)
 +      {
++        // A block ending in a conditional relative branch (bc, no link) goes
++        // to the branch's target or the next instruction: both are known
++        // here although which one is decided at run time.
++        std::optional<u32> e1, e2;
++        if (!had_known && prev_inst.OPCD == 16 && !prev_inst.LK)
++        {
++          e1 = u32(SignExt16(s16(prev_inst.BD << 2))) + (prev_inst.AA ? 0 : prev_pc);
++          e2 = prev_pc + 4;
++        }
++        // A conditional bclr/bcctr: the target isn't known, the fall-through
++        // is.
++        else if (!had_known && prev_inst.OPCD == 19 && !prev_inst.LK &&
++                 (prev_inst.SUBOP10 == 16 || prev_inst.SUBOP10 == 528) &&
++                 (prev_inst.BO & 0x14) != 0x14)
++          e2 = prev_pc + 4;
 +        end_block_inline(*reinterpret_cast<const EndBlockOperands<false>*>(payload),
 +                         static_cast<u32>(regions.size()), false, exit_kind(prev_inst),
 +                         prev_pc + 4, is_call(prev_inst),
-+                         had_known ? std::optional<u32>(known_npc_val) : std::nullopt);
++                         had_known ? std::optional<u32>(known_npc_val) : std::nullopt, e1, e2,
++                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 16 && !prev_inst.LK);
 +        p = payload + size;
 +        continue;
 +      }
@@ -8894,7 +9088,8 @@ index 0000000000..96f0c498b8
 +          c.Br(2 + static_cast<u32>(regions.size() - 1 - li));
 +          c.End();
 +          end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
-+                           1 + static_cast<u32>(regions.size()), true);
++                           1 + static_cast<u32>(regions.size()), true, 0, 0, false, std::nullopt,
++                           std::optional<u32>(target));
 +          c.End();
 +          if (regions.back().is_loop && regions.back().target == prev_pc)
 +          {
@@ -8936,8 +9131,17 @@ index 0000000000..96f0c498b8
 +        c.If();
 +        end_block_inline({op.downcount, op.num_load_stores, op.num_fp_inst},
 +                         1 + static_cast<u32>(regions.size()), true, exit_kind(prev_inst),
-+                         prev_pc + 4, is_call(prev_inst));
++                         prev_pc + 4, is_call(prev_inst), std::nullopt,
++                         target ? std::optional<u32>(target) : std::nullopt, std::nullopt,
++                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 16 && !prev_inst.LK);
 +        c.End();
++        // Not taken: npc is the fall-through, known for the EndBlock that
++        // follows (DOLPHIN_AOT_KNOWN_FALLTHROUGH).
++        if (s_known_fallthrough)
++        {
++          have_known = true;
++          known_npc_val = op.fallthrough_pc;
++        }
 +        p = payload + size;
 +        continue;
 +      }
@@ -9015,6 +9219,11 @@ index 0000000000..96f0c498b8
 +    c.Unreachable();
 +  used |= emitter.ever_used | emitter.loaded;
 +  written |= emitter.ever_dirty | emitter.dirty;
++  if (flow_collect)
++  {
++    s_aot_flow.w[mi] = emitter.ever_dirty | emitter.dirty;
++    s_aot_flow.fw[mi] = emitter.blk_fwritten;
++  }
 +  }  // members
 +  if (fn)
 +  {
@@ -10217,8 +10426,19 @@ index 0000000000..96f0c498b8
 +    std::vector<u8> code;
 +    u32 used = 0, written = 0;
 +    s_wasm_dry = true;
++    s_aot_flow.collect = s_precise_wb;
++    s_aot_flow.ready = false;
 +    const bool ok1 = EmitWasmCode(members, &fn, 0, 0, code, used, written);
++    s_aot_flow.collect = false;
 +    s_wasm_dry = false;
++    if (ok1 && s_precise_wb)
++    {
++      std::vector<u32> starts;
++      starts.reserve(members.size());
++      for (const WasmEntryOperands* m : members)
++        starts.push_back(m->block->effectiveAddress);
++      AotFlowSolve(starts, fn.lo, fn.hi);
++    }
 +    if (!ok1)
 +    {
 +      skipped++;
@@ -10230,6 +10450,7 @@ index 0000000000..96f0c498b8
 +    s_aot_fpin_written = s_aot_last_fwritten;
 +    const bool ok2 = EmitWasmCode(members, &fn, pin ? (used | written) : 0, written, code, used2, written2);
 +    s_aot_fpin = s_aot_fpin_written = 0;
++    s_aot_flow.ready = false;
 +    if (!ok2)
 +    {
 +      skipped++;
