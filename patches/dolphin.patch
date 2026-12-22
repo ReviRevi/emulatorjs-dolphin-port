@@ -11866,10 +11866,17 @@ index 56b35c4312..cf40c73e54 100644
  void Host_Message(HostMessageID id)
  {
 diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
-index 4ced7bf525..3e1a71acc3 100644
+index 4ced7bf525..4beaa56305 100644
 --- a/Source/Core/DolphinLibretro/Input.cpp
 +++ b/Source/Core/DolphinLibretro/Input.cpp
-@@ -19,6 +19,7 @@
+@@ -1,4 +1,6 @@
+ #include <algorithm>
++#include <atomic>
++#include <cmath>
+ #include <array>
+ #include <cassert>
+ #include <string_view>
+@@ -19,6 +21,7 @@
  #include "Core/HW/EXI/EXI_Device.h"
  #include "Core/HW/EXI/EXI_DeviceMic.h"
  #include "Core/HW/GBAPad.h"
@@ -11877,7 +11884,15 @@ index 4ced7bf525..3e1a71acc3 100644
  #include "Core/HW/GCKeyboard.h"
  #include "Core/HW/GCPad.h"
  #include "Core/HW/GCPadEmu.h"
-@@ -64,6 +65,8 @@
+@@ -26,6 +29,7 @@
+ #include "Core/HW/WiimoteEmu/Extension/Classic.h"
+ #include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
+ #include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "InputCommon/ControllerEmu/ControlGroup/Cursor.h"
+ #include "Core/HW/WiimoteReal/WiimoteReal.h"
+ #include "Core/HW/SI/SI.h"
+ #include "Core/HW/SI/SI_Device.h"
+@@ -64,6 +68,8 @@
  #define RETRO_DEVICE_WIIMOTE_MP_NC ((9 << 8) | RETRO_DEVICE_JOYPAD)
  #define RETRO_DEVICE_WIIMOTE_MP_CC ((10 << 8) | RETRO_DEVICE_JOYPAD)
  #define RETRO_DEVICE_WIIMOTE_MP_CC_PRO ((11 << 8) | RETRO_DEVICE_JOYPAD)
@@ -11886,16 +11901,20 @@ index 4ced7bf525..3e1a71acc3 100644
  
  /// The same remote with the dongle taken off, so everything downstream stays
  /// written against the five original ids.
-@@ -112,6 +115,8 @@ static struct retro_rumble_interface rumble{};
+@@ -112,6 +118,12 @@ static struct retro_rumble_interface rumble{};
  static unsigned input_types[8];
  // What the frontend set for each port, before the Wiimote device option replaces it.
  static unsigned frontend_types[8];
 +// Players the page put a real Wii Remote on (dolphin_wiimote_set_real), whatever the frontend set.
 +static bool real_wiimote[4];
++// Where the page says the player aims (dolphin_aim): -1..1 across and down
++// the game's picture, for the pointer's first touch index; NaN: not set (the
++// frontend's own pointer, as before).
++static std::atomic<float> page_aim[4][2] = {{NAN, NAN}, {NAN, NAN}, {NAN, NAN}, {NAN, NAN}};
  static bool g_init_wiimotes = false;
  static bool s_sensor_init_pending = false;
  static bool sensor_enabled[NUM_CONTROLLERS_FOR_SENSORS][SENSOR_COUNT] = {};
-@@ -233,19 +238,26 @@ static struct retro_input_descriptor descWiimoteSideways[] = {
+@@ -233,19 +245,26 @@ static struct retro_input_descriptor descWiimoteSideways[] = {
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP, "Up"},
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down"},
      {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right"},
@@ -11927,7 +11946,23 @@ index 4ced7bf525..3e1a71acc3 100644
      {0},
  };
  
-@@ -573,6 +585,9 @@ void InitStage2()
+@@ -337,6 +356,15 @@ private:
+     std::string GetName() const override { return m_name; }
+     ControlState GetState() const override
+     {
++      // The page's aim, when it gives one: exact, unlike the frontend's
++      // pointer, which goes through its idea of the canvas and viewport.
++      if (m_device == RETRO_DEVICE_POINTER && m_index == 0 && m_port < 4 &&
++          (m_id == RETRO_DEVICE_ID_POINTER_X || m_id == RETRO_DEVICE_ID_POINTER_Y))
++      {
++        const float a = page_aim[m_port][m_id == RETRO_DEVICE_ID_POINTER_Y ? 1 : 0].load(std::memory_order_relaxed);
++        if (!std::isnan(a))
++          return std::max(0.0, std::clamp<double>(a, -1.0, 1.0) * 0x7FFF / m_range);
++      }
+       return std::max(0.0, input_cb(m_port, m_device, m_index, m_id) / m_range);
+     }
+ 
+@@ -573,6 +601,9 @@ void InitStage2()
  {
    static const struct retro_controller_description gcpad_desc[] = {
        {"GameCube Controller", RETRO_DEVICE_JOYPAD},
@@ -11937,7 +11972,7 @@ index 4ced7bf525..3e1a71acc3 100644
    };
  
    if (Core::System::GetInstance().IsWii() && !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
-@@ -1218,6 +1233,98 @@ void retro_set_input_state(retro_input_state_t cb)
+@@ -1218,6 +1249,98 @@ void retro_set_input_state(retro_input_state_t cb)
    Libretro::Input::input_cb = cb;
  }
  
@@ -12036,7 +12071,7 @@ index 4ced7bf525..3e1a71acc3 100644
  /// The device the Wiimote device option puts on a Wii port, or the frontend's
  /// choice when the option leaves it to each port.
  static unsigned wii_port_device(unsigned device, bool altGCPorts)
-@@ -1240,6 +1347,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
+@@ -1240,6 +1363,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
    const std::string choice =
        Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::DEFAULT_DEVICE);
  
@@ -12049,7 +12084,7 @@ index 4ced7bf525..3e1a71acc3 100644
    for (const auto& [name, id] : devices)
    {
      // With the alternative GC ports, GameCube controllers have ports 5-8 to themselves.
-@@ -1259,9 +1372,14 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
+@@ -1259,9 +1388,14 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
      return;
  
    Libretro::Input::frontend_types[port] = device;
@@ -12064,7 +12099,7 @@ index 4ced7bf525..3e1a71acc3 100644
  
    Libretro::Input::input_types[port] = device;
    auto& si = Core::System::GetInstance().GetSerialInterface();
-@@ -1479,6 +1597,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1479,6 +1613,36 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
  
    Core::System& system = Core::System::GetInstance();
  
@@ -12101,7 +12136,7 @@ index 4ced7bf525..3e1a71acc3 100644
    Config::SetBaseOrCurrent(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port),
      system.IsTriforce() ? SerialInterface::SIDEVICE_AM_BASEBOARD : SerialInterface::SIDEVICE_GC_CONTROLLER);
    si.ChangeDevice(Config::Get(Config::GetInfoForSIDevice(port > 3 ? port - 4 : port)), port > 3 ? port - 4 : port);
-@@ -1517,16 +1665,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
+@@ -1517,16 +1681,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
    gcMainStick->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
    gcCStick->SetControlExpression(0, "`" + devAnalog + ":Y1-`");     // Up
    gcCStick->SetControlExpression(1, "`" + devAnalog + ":Y1+`");     // Down
@@ -12130,7 +12165,7 @@ index 4ced7bf525..3e1a71acc3 100644
    gcTriggers->SetControlExpression(2,
                                     "`" + devAnalog + ":Trigger0+`|L3");  // L-trigger Soft Press
    gcTriggers->SetControlExpression(3,
-@@ -1754,10 +1908,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1754,10 +1924,16 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
        }
        else
        {
@@ -12151,7 +12186,7 @@ index 4ced7bf525..3e1a71acc3 100644
        }
  
        if (dsu_enabled)
-@@ -1854,20 +2014,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1854,20 +2030,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
            if (wmAccelOff) wmAccelOff->SetControlExpression(i, "");
            if (wmGyroOff) wmGyroOff->SetControlExpression(i, "");
          }
@@ -12203,7 +12238,7 @@ index 4ced7bf525..3e1a71acc3 100644
  
      f.irModifier = true;
      f.swingModifier = true;
-@@ -1877,9 +2060,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+@@ -1877,9 +2076,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
      f.irPassthrough = true;
      Libretro::Input::UpdateWiimoteMappings(f, port, device);
  
@@ -12218,7 +12253,7 @@ index 4ced7bf525..3e1a71acc3 100644
    }
  
    ControllerEmu::ControlGroup* wmOptions = wm->GetWiimoteGroup(WiimoteGroup::Options);
-@@ -1982,3 +2167,53 @@ void poll_microphone()
+@@ -1982,3 +2183,83 @@ void poll_microphone()
      }
    }
  }
@@ -12236,6 +12271,36 @@ index 4ced7bf525..3e1a71acc3 100644
 +    return;
 +  Libretro::Input::real_wiimote[port] = on != 0;
 +  retro_set_controller_port_device(port, Libretro::Input::frontend_types[port]);
++}
++
++// The page's aim for player `port` (website player.html, jlAim): where the
++// mouse or a finger is on the game's picture, x and y from -1 (left, top)
++// to 1 (right, bottom). Used for the Wii Remote's pointer in its "Mouse
++// controls pointer" mode instead of the frontend's pointer, which maps the
++// mouse through its own idea of the canvas size and left the cursor off by
++// a growing amount toward the edges. NaN for x lets go (the frontend's
++// pointer again).
++extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_aim(int port, float x, float y)
++{
++  if (port < 0 || port > 3)
++    return;
++  Libretro::Input::page_aim[port][0].store(std::isnan(x) ? NAN : x, std::memory_order_relaxed);
++  Libretro::Input::page_aim[port][1].store(std::isnan(x) ? NAN : y, std::memory_order_relaxed);
++}
++
++// What the Wii Remote's pointer reads now, before Dolphin's own shaping
++// (tests): axis 0 x, 1 y, in thousandths of the full range (-1000..1000);
++// -9999: not a Wii game or no emulated remote.
++extern "C" EMSCRIPTEN_KEEPALIVE int dolphin_aim_read(int port, int axis)
++{
++  if (port < 0 || port > 3 || !Core::System::GetInstance().IsWii())
++    return -9999;
++  auto* wm = static_cast<WiimoteEmu::Wiimote*>(Wiimote::GetConfig()->GetController(port));
++  auto* point = wm ? static_cast<ControllerEmu::Cursor*>(wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Point)) : nullptr;
++  if (!point)
++    return -9999;
++  const auto raw = point->GetState(false);
++  return static_cast<int>(std::lround((axis ? raw.y : raw.x) * 1000.0));
 +}
 +
 +// 1 if the player has the real Wii Remote source, 0 if not, -1 not a Wii game.
