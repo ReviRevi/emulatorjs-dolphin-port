@@ -712,3 +712,32 @@ one core), within this sandbox's noise. Stores aren't what fsbench waits on:
 61% of its blocks are still reached through the dispatcher, and half its
 leaves are calls. Those are the next steps (precise loads, then leaf inlining
 and direct branches), and they build on this dataflow.
+
+### Follow-up: calls and jumps through CTR (2026-12-22)
+
+Jenkins #20 had judgebench 6.4% and transbench 4% slower. Both call small
+functions through pointers (`bctrl`), grouped into the caller's wasm
+function, so those calls and their returns are jumps inside it. Neither had a
+known target, so each wrote back every changed register: stores per 100
+instructions went 0.8 → 76.7 (judgebench) and 0.1 → 52.9 (transbench). Now:
+
+- a jump through CTR (`bcctr`, a switch's jump table) may land on any block:
+  every block assumes what it may have left changed, and it writes nothing;
+- a call through CTR may land on the functions grouped in after the first
+  (the ones found in pointer tables), checked at run time;
+- a return from a function may land after the calls to it made here (direct
+  calls naming it; calls through pointers if it's one of those), checked at
+  run time. Counting every call's return point for every return had cost
+  80003608 (its own final return seemed to reach all its call sites).
+
+The run-time check is a binary search of compares over the sorted places
+(transbench's 64 functions: six compares), not one compare each.
+
+| stores per 100 instructions | before | #20 | now |
+|---|---|---|---|
+| fsbench | 94.1 | 56.5 | 56.6 |
+| 80003608 | 175.2 | 83.0 | 82.9 |
+| judgebench | 0.8 | 76.7 | 0.8 |
+| transbench | 0.1 | 52.9 | 0.1 |
+
+Checksums unchanged (also ptrtest, retbench, lcbench, fpbench, reltest).

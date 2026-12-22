@@ -2861,10 +2861,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..131085ac8e
+index 0000000000..d57e29bf6a
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,7666 @@
+@@ -0,0 +1,7763 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7687,7 +7687,43 @@ index 0000000000..131085ac8e
 +  std::vector<u32> din;              // per block: GPRs maybe dirty on arrival
 +  std::vector<u64> fdin;             // per block: FPR halves maybe dirty on arrival
 +  std::vector<u8> ret;               // per block: may return (blr) into the function
-+  std::vector<u32> rets;             // return points of the function's own calls
++  std::vector<u8> ctr;               // per block: jumps through CTR (a jump table: anywhere)
++  std::vector<u8> ccall;             // per block: calls through CTR (a pointer: a function's start)
++  std::vector<u32> entries;          // the starts of the functions compiled together
++
++  // The function compiled here that an address is in: the start of the last
++  // one at or before it.
++  u32 FunctionOf(u32 a) const
++  {
++    u32 f = entries.empty() ? 0 : entries[0];
++    for (const u32 e : entries)
++      if (e <= a && e > f)
++        f = e;
++    return f;
++  }
++  // Functions called through pointers: the ones grouped in after the first
++  // (found in pointer tables); the first is called directly.
++  bool PointerTarget(u32 fn) const { return !entries.empty() && fn != entries[0]; }
++  // Where a return from the block at `a` may land here: after a call to its
++  // function (direct), or after a call through a pointer if its function is
++  // one of those.
++  std::vector<u32> ReturnsFrom(u32 a) const
++  {
++    const u32 fn = FunctionOf(a);
++    std::vector<u32> out;
++    for (const auto& [where, callee] : rets)
++      if (callee == fn || (callee == ~0u && PointerTarget(fn)))
++        out.push_back(where);
++    return out;
++  }
++  // Where a call through a pointer from here may land: those functions' starts.
++  std::vector<u32> PointerEntries() const
++  {
++    return entries.size() > 1 ? std::vector<u32>(entries.begin() + 1, entries.end()) : std::vector<u32>{};
++  }
++  // Return points of the calls made here: { where, the function called (a
++  // direct call), or ~0 (through a pointer) }.
++  std::vector<std::pair<u32, u32>> rets;
 +};
 +AotFlow s_aot_flow;
 +
@@ -7715,9 +7751,21 @@ index 0000000000..131085ac8e
 +  // checks at run time that it did; elsewhere it writes back).
 +  for (size_t i = 0; i < n; i++)
 +    if (i < f.ret.size() && f.ret[i])
-+      for (const u32 a : f.rets)
++      for (const u32 a : f.ReturnsFrom(starts[i]))
 +        if (a >= lo && a < hi && ((a - lo) & 3) == 0 && at[(a - lo) / 4] >= 0)
 +          succ[i].push_back(at[(a - lo) / 4]);
++  // A jump through CTR (a jump table) may land on any block; a call through
++  // CTR on one of the functions compiled here (pass 2 checks at run time).
++  for (size_t i = 0; i < n; i++)
++  {
++    if (i < f.ctr.size() && f.ctr[i])
++      for (size_t t = 0; t < n; t++)
++        succ[i].push_back(static_cast<int>(t));
++    if (i < f.ccall.size() && f.ccall[i])
++      for (const u32 a : f.PointerEntries())
++        if (a >= lo && a < hi && ((a - lo) & 3) == 0 && at[(a - lo) / 4] >= 0)
++          succ[i].push_back(at[(a - lo) / 4]);
++  }
 +  f.din.assign(n, 0);
 +  f.fdin.assign(n, 0);
 +  for (bool changed = true; changed;)
@@ -8029,6 +8077,8 @@ index 0000000000..131085ac8e
 +    s_aot_flow.fw.assign(members.size(), 0);
 +    s_aot_flow.to.assign(members.size(), {});
 +    s_aot_flow.ret.assign(members.size(), 0);
++    s_aot_flow.ctr.assign(members.size(), 0);
++    s_aot_flow.ccall.assign(members.size(), 0);
 +    s_aot_flow.rets.clear();
 +  }
 +  size_t cur_mi = 0;  // the block being emitted (function mode)
@@ -8121,7 +8171,8 @@ index 0000000000..131085ac8e
 +                              bool in_branch = false, int kind = 0, u32 ret_pc = 0,
 +                              bool call = false, std::optional<u32> known = std::nullopt,
 +                              std::optional<u32> edge = std::nullopt,
-+                              std::optional<u32> edge2 = std::nullopt, bool ret = false) {
++                              std::optional<u32> edge2 = std::nullopt, bool ret = false,
++                              bool ctr = false) {
 +    // `known`: npc as a compile-time constant (after an unconditional `b` or
 +    // a cut-off block), already in npc. Then pc doesn't need reloading and
 +    // where to go is decided here instead of compared at run time.
@@ -8137,11 +8188,15 @@ index 0000000000..131085ac8e
 +        s_aot_flow.to[cur_mi].push_back(*edge2);
 +      if (!known && ret)
 +        s_aot_flow.ret[cur_mi] = 1;
++      if (!known && ctr)
++        (call ? s_aot_flow.ccall : s_aot_flow.ctr)[cur_mi] = 1;
 +      // Only calls into this function come back to it through one of its
-+      // own returns (others come back through a resume).
-+      if (call && to_addr && *to_addr - fn->lo < fn->hi - fn->lo &&
++      // own returns (others come back through a resume): direct ones with
++      // their target here, and indirect ones (bctrl: a pointer or a table,
++      // often to a small function grouped with this one), which may.
++      if (call && (!to_addr || *to_addr - fn->lo < fn->hi - fn->lo) &&
 +          ret_pc - fn->lo < fn->hi - fn->lo)
-+        s_aot_flow.rets.push_back(ret_pc);
++        s_aot_flow.rets.push_back({ret_pc, to_addr ? *to_addr : ~0u});
 +    }
 +    if (!s_known_npc)
 +      known.reset();
@@ -8239,32 +8294,69 @@ index 0000000000..131085ac8e
 +        c.If();
 +        // Precise write-back: a block not known here gets memory up to date
 +        // (its set was worked out without this jump).
-+        if (flow_use && !to_addr && (edge2 || (ret && !s_aot_flow.rets.empty())))
++        // Through CTR (a pointer or a jump table: often a small function
++        // grouped with this one): any block here assumes what this one may
++        // have left changed (the analysis said so), so nothing to write.
++        if (flow_use && !to_addr && ctr && !call)
++          emitter.FlushUnpinned(true);
++        else if (flow_use && !to_addr && (edge2 || ret || (ctr && call)))
 +        {
 +          // Not known, but some of the places it may go are (a conditional
 +          // return or bcctr falls through; a return lands after one of the
-+          // function's own calls): registers stay put when going to one of
++          // function's own calls; a call through a pointer, on one of the
++          // functions compiled here): registers stay put when going to one of
 +          // them, which pass 1 recorded; anywhere else gets memory current.
 +          std::vector<u32> cands;
 +          if (edge2)
 +            cands.push_back(*edge2);
 +          if (ret)
-+            for (const u32 a : s_aot_flow.rets)
-+              if (std::find(cands.begin(), cands.end(), a) == cands.end())
-+                cands.push_back(a);
-+          for (size_t k = 0; k < cands.size(); k++)
 +          {
-+            c.LocalGet(L_PC);
-+            c.I32ConstU(cands[k]);
-+            c.I32Ne();
-+            if (k)
-+              c.I32And();
++            const std::vector<u32> r = s_aot_flow.ReturnsFrom(bp->effectiveAddress);
++            cands.insert(cands.end(), r.begin(), r.end());
 +          }
-+          c.If();
-+          emitter.Flush(true);
-+          c.Else();
-+          emitter.FlushUnpinned(true);
-+          c.End();
++          if (ctr && call)
++          {
++            const std::vector<u32> e = s_aot_flow.PointerEntries();
++            cands.insert(cands.end(), e.begin(), e.end());
++          }
++          std::sort(cands.begin(), cands.end());
++          cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
++          if (cands.empty())
++            emitter.Flush(true);
++          else
++          {
++            // Is pc one of them: a binary search of compares (log2 of how
++            // many), then a few equal tests. Leaves 1 (one of them) or 0.
++            std::function<void(size_t, size_t)> member = [&](size_t a, size_t b) {
++              if (b - a <= 3)
++              {
++                for (size_t k = a; k < b; k++)
++                {
++                  c.LocalGet(L_PC);
++                  c.I32ConstU(cands[k]);
++                  c.I32Eq();
++                  if (k > a)
++                    c.I32Or();
++                }
++                return;
++              }
++              const size_t mid = (a + b) / 2;
++              c.LocalGet(L_PC);
++              c.I32ConstU(cands[mid]);
++              c.I32LtU();
++              c.If(WasmJit::I32);
++              member(a, mid);
++              c.Else();
++              member(mid, b);
++              c.End();
++            };
++            member(0, cands.size());
++            c.If();
++            emitter.FlushUnpinned(true);
++            c.Else();
++            emitter.Flush(true);
++            c.End();
++          }
 +        }
 +        else if (flow_use && !to_addr)
 +          emitter.Flush(true);
@@ -9030,7 +9122,8 @@ index 0000000000..131085ac8e
 +                         static_cast<u32>(regions.size()), false, exit_kind(prev_inst),
 +                         prev_pc + 4, is_call(prev_inst),
 +                         had_known ? std::optional<u32>(known_npc_val) : std::nullopt, e1, e2,
-+                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 16 && !prev_inst.LK);
++                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 16 && !prev_inst.LK,
++                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 528);
 +        p = payload + size;
 +        continue;
 +      }
@@ -9133,7 +9226,8 @@ index 0000000000..131085ac8e
 +                         1 + static_cast<u32>(regions.size()), true, exit_kind(prev_inst),
 +                         prev_pc + 4, is_call(prev_inst), std::nullopt,
 +                         target ? std::optional<u32>(target) : std::nullopt, std::nullopt,
-+                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 16 && !prev_inst.LK);
++                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 16 && !prev_inst.LK,
++                         prev_inst.OPCD == 19 && prev_inst.SUBOP10 == 528);
 +        c.End();
 +        // Not taken: npc is the fall-through, known for the EndBlock that
 +        // follows (DOLPHIN_AOT_KNOWN_FALLTHROUGH).
@@ -10225,6 +10319,7 @@ index 0000000000..131085ac8e
 +    u32 lo, hi;
 +    std::vector<u32> leaders;
 +    u64 callers = 0;  // call sites into its functions
++    std::vector<u32> entries;  // its functions' starts
 +  };
 +  std::vector<AotRange> groups;
 +  {
@@ -10250,6 +10345,7 @@ index 0000000000..131085ac8e
 +      }
 +      AotRange& g = groups.back();
 +      g.hi = hi0;
++      g.entries.push_back(lo0);
 +      g.leaders.insert(g.leaders.end(), leaders.begin(), leaders.end());
 +      if (const auto c = callers.find(lo0); c != callers.end())
 +        g.callers += c->second;
@@ -10428,6 +10524,7 @@ index 0000000000..131085ac8e
 +    s_wasm_dry = true;
 +    s_aot_flow.collect = s_precise_wb;
 +    s_aot_flow.ready = false;
++    s_aot_flow.entries = groups[fi].entries;
 +    const bool ok1 = EmitWasmCode(members, &fn, 0, 0, code, used, written);
 +    s_aot_flow.collect = false;
 +    s_wasm_dry = false;
