@@ -2934,10 +2934,10 @@ index 3b4c4a0637..382db622b2 100644
    if (block.near_begin != block.near_end)
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
 new file mode 100644
-index 0000000000..d57e29bf6a
+index 0000000000..f5b5f35a87
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
-@@ -0,0 +1,7763 @@
+@@ -0,0 +1,7853 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3143,7 +3143,8 @@ index 0000000000..d57e29bf6a
 +  L_GPR0 = 8,  // r0..r31 cached in locals (Emitter::PushGPR / SetGPR)
 +  L_RET = 8 + 32,  // AOT function leaving: a call's return address, else 0
 +  L_PC = 8 + 33,   // AOT function: pc (what the exits stored), for the jumps and the dispatch
-+  L_I32_COUNT = 8 + 34,
++  L_SEL = 8 + 34,  // AOT function: which of the dispatch's other tables the next jump uses (0: the usual)
++  L_I32_COUNT = 8 + 35,
 +  L_X = L_I32_COUNT,  // i64 scratch
 +  L_X2,               // i64 scratch
 +  L_I64_END,
@@ -8068,6 +8069,13 @@ index 0000000000..d57e29bf6a
 +  // How deep the function's dispatch loop is from a block's top level (past
 +  // the block's own loop): see the layout below.
 +  u32 fn_top_extra = 0;
++  // Precise write-back: the dispatch's other tables (docs/aot.md, "the
++  // dispatch decides"). Each holds only the blocks one kind of jump may land
++  // on with its registers in place (a call through a pointer: the functions
++  // grouped in; a return: after the calls to its function); anything else
++  // goes to $default (write back, leave). A jump of that kind sets L_SEL to
++  // the table's number (1-based) instead of checking pc itself.
++  std::vector<std::vector<u32>> sel_sets;
 +
 +  const u32 ppc = static_cast<u32>(reinterpret_cast<uintptr_t>(&m_ppc_state));
 +  s_helper_ppc = &m_ppc_state;
@@ -8423,12 +8431,25 @@ index 0000000000..d57e29bf6a
 +              member(mid, b);
 +              c.End();
 +            };
-+            member(0, cands.size());
-+            c.If();
-+            emitter.FlushUnpinned(true);
-+            c.Else();
-+            emitter.Flush(true);
-+            c.End();
++            const auto sel = edge2 ? sel_sets.end() : std::find(sel_sets.begin(), sel_sets.end(), cands);
++            if (sel != sel_sets.end())
++            {
++              // The dispatch's own table for these places decides: registers
++              // stay put; anywhere else leaves through $default, which
++              // writes back everything pinned.
++              emitter.FlushUnpinned(true);
++              c.I32Const(static_cast<s32>(sel - sel_sets.begin() + 1));
++              c.LocalSet(L_SEL);
++            }
++            else
++            {
++              member(0, cands.size());
++              c.If();
++              emitter.FlushUnpinned(true);
++              c.Else();
++              emitter.Flush(true);
++              c.End();
++            }
 +          }
 +        }
 +        else if (flow_use && !to_addr)
@@ -8682,6 +8703,75 @@ index 0000000000..d57e29bf6a
 +    std::vector<u32> table((fn->hi - fn->lo) / 4, static_cast<u32>(nmem));
 +    for (size_t i = 0; i < nmem; i++)
 +      table[(members[i]->block->effectiveAddress - fn->lo) / 4] = static_cast<u32>(i);
++    // The other tables (sel_sets, above): the places a call through a
++    // pointer may land, and for each function here the places its returns
++    // may. Only sets a compare search would be slow for (SEL_MIN+: below
++    // that, its few compares beat the dispatch's extra indirect jumps:
++    // judgebench's four judges were 8% slower through a table), the largest
++    // first, within a size budget (each table is as long as the function).
++    if (flow_use)
++    {
++      std::vector<std::vector<u32>> sets;
++      auto add = [&](std::vector<u32> v) {
++        std::sort(v.begin(), v.end());
++        v.erase(std::unique(v.begin(), v.end()), v.end());
++        constexpr size_t SEL_MIN = 16;
++        if (v.size() >= SEL_MIN && std::find(sets.begin(), sets.end(), v) == sets.end())
++          sets.push_back(std::move(v));
++      };
++      if (std::any_of(s_aot_flow.ccall.begin(), s_aot_flow.ccall.end(), [](u8 x) { return x != 0; }))
++        add(s_aot_flow.PointerEntries());
++      for (const u32 e : s_aot_flow.entries)
++        add(s_aot_flow.ReturnsFrom(e));
++      std::stable_sort(sets.begin(), sets.end(), [](const auto& a, const auto& b) { return a.size() > b.size(); });
++      constexpr size_t MAX_TABLES = 8, MAX_ENTRIES = 32768;
++      for (auto& v : sets)
++        if (sel_sets.size() < MAX_TABLES && (sel_sets.size() + 1) * table.size() <= MAX_ENTRIES)
++          sel_sets.push_back(std::move(v));
++    }
++    if (!sel_sets.empty())
++    {
++      // if (L_SEL) { L_SEL = 0; br_table on the chosen table } (the usual
++      // table follows). Inside: the `if`, then (more than one table) one
++      // block per table and a br_table picking one.
++      const size_t T = sel_sets.size();
++      c.LocalGet(L_SEL);
++      c.If();
++      if (T > 1)
++      {
++        for (size_t k = 0; k < T; k++)
++          c.Block();
++        c.LocalGet(L_SEL);
++        c.I32Const(1);
++        c.I32Sub();
++        std::vector<u32> pick(T);
++        for (size_t k = 0; k < T; k++)
++          pick[k] = static_cast<u32>(k);
++        c.BrTable(pick, static_cast<u32>(T - 1));
++      }
++      for (size_t k = 0; k < T; k++)
++      {
++        if (T > 1)
++          c.End();  // table k's code follows: T - 1 - k blocks and the `if` around it
++        const u32 depth = static_cast<u32>(T - k);
++        std::vector<u32> t2(table.size(), static_cast<u32>(nmem) + depth);
++        for (size_t i = 0; i < nmem; i++)
++        {
++          const u32 a = members[i]->block->effectiveAddress;
++          if (std::binary_search(sel_sets[k].begin(), sel_sets[k].end(), a))
++            t2[(a - fn->lo) / 4] = static_cast<u32>(i) + depth;
++        }
++        c.I32Const(0);
++        c.LocalSet(L_SEL);
++        c.LocalGet(L_PC);
++        c.I32ConstU(fn->lo);
++        c.I32Sub();
++        c.I32Const(2);
++        c.I32ShrU();
++        c.BrTable(t2, static_cast<u32>(nmem) + depth);
++      }
++      c.End();  // if
++    }
 +    c.LocalGet(L_PC);
 +    c.I32ConstU(fn->lo);
 +    c.I32Sub();

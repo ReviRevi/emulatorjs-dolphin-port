@@ -741,3 +741,38 @@ The run-time check is a binary search of compares over the sorted places
 | transbench | 0.1 | 52.9 | 0.1 |
 
 Checksums unchanged (also ptrtest, retbench, lcbench, fpbench, reltest).
+
+### Follow-up: the dispatch decides (2026-12-23)
+
+Jenkins #29 timed what the check above costs: transbench 15.2% slower than
+main (it had been 4% with the stores), judgebench 4%. transbench is almost
+nothing but calls through a pointer and returns, into functions of three or
+four instructions, so six compares on each call cost more than the stores
+they save.
+
+The function's dispatch already looks pc up in a `br_table` the moment the
+jump arrives, so the question "is it one of the places this jump may land?"
+can be answered there for nothing. Each function now gets, beside its usual
+table, one table per set of places that is large enough to need a long
+search (sixteen or more): the functions grouped in from pointer tables, and for each
+function here the return points of the calls to it. A table maps those
+places to their blocks and every other address to `$default`, which writes
+back everything pinned and leaves (already the way out for an address that
+isn't a block start, so it is safe for anything). A jump of that kind writes
+back what isn't pinned, sets `L_SEL` to its table's number and branches to
+`$top`; the dispatch starts with `if (L_SEL) { L_SEL = 0; br_table on that
+table }` (with more than one table, a small `br_table` picks it first).
+Other jumps pay one `local.get`/`if` at `$top`, and only in functions that
+have such tables.
+
+Smaller sets, and a conditional return's fall-through with its return
+points, keep the inline compares: with a table for as few as four places,
+judgebench (four judge functions) was 8% slower here, since its few compares
+cost less than the dispatch's extra indirect jumps. At most eight tables per
+function and 32768 entries in all (each table is as long as the function).
+
+Here (headless Chrome, 2 cores, 3 runs each, noise about ±5%), against the
+core before this change: transbench 58.0% → 72.6% (+25%), judgebench +4%,
+fsbench +3%, cpubench −3% and retbench −6% (both within the noise: their runs
+overlap, and retbench was +0.7% in an earlier run). Checksums unchanged
+(transbench, judgebench, retbench, ptrtest, reltest, lcbench, cpubench).
