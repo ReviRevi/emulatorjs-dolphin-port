@@ -1672,3 +1672,84 @@ is a HID device, and WebHID reaches it.
   back → player 1 again, player back on the controller. All pass with
   mem2test (Wii mode); a Wii DOL has no Bluetooth stack, so what the game does
   with the remote is for the real-remote test.
+
+## Which Wii Remote the page remaps (2026-12-22)
+
+The website's Controller buttons has a layout per way of holding the emulated
+Wii Remote (upright, sideways, with a Nunchuk), since the core turns the same
+RetroPad input into a different remote button in each (Input.cpp). The page
+asks which is in play:
+
+- **Core: `dolphin_wiimote_device(port)`** (Input.cpp): 1 upright, 2 sideways,
+  3 Nunchuk, 4 Classic / Classic Pro, 5 GameCube controller, 6 real Wii
+  Remote, 0 nothing or not a Wii game; MotionPlus counts as the remote without
+  it. It can change once the game ID is known (`OnGameIdKnown`), so the page
+  asks again each second and re-applies when it does.
+- **Page (website `public/emu/player.html`, `remapNow` / `jlRemapSystem`):**
+  1-3 get the arcade's `wii` / `wiisw` / `wiinc` layouts, 5 and GameCube games
+  the `gamecube` one, 4 and 6 the stock buttons (a real remote is never
+  remapped). A core without the export: Wii games as before.
+- **Checked** with mem2test (with `dolphin_wiimote_default_device` upright,
+  sideways and nunchuk: 1, 2, 3, each layout applied) and fpbench (0, the
+  GameCube layout).
+
+## Memory card writes on demand (2026-12-22)
+
+The arcade fingerprints a game's save files when it takes a resume state, so
+a state only goes back in on top of the save it was taken with (website
+`saveGuard.js`). Dolphin writes a GCI folder memory card to its files only
+after the game has been quiet for a second (`GCMemcardDirectory::FlushThread`),
+while the state already holds the card (`DoState` keeps the saves), so a state
+taken within that second was fingerprinted with the old files and later
+looked older than the save.
+
+- **Core: `dolphin_flush_memcards()`** (DolphinLibretro/Main.cpp): both slots'
+  pending writes now, through `MemoryCardBase::FlushNow` (a no-op except
+  `GCMemcardDirectory`, which runs `FlushToFile` under its own write lock,
+  only when save data is writable). GameCube games only. Emulation untouched.
+- **Page:** the arcade calls it before writing out saves (`flushSaves`, which
+  runs before every state) and before an upload (`cloudPush`). A core without
+  it: as before.
+- **Checked:** fpbench and mem2test call it 20 times mid-game (0.1 ms; the
+  game keeps running, no errors).
+
+## The Wii pointer from the page (2026-12-22)
+
+The arcade aims the Wii Remote with the mouse or a finger. The page used to
+send mouse events to the emulator's canvas, which RetroArch maps into its
+pointer through its own idea of the viewport: it assumed a 16:9 Wii picture
+has bars inside the 4:3 canvas, but the core stretches the picture over the
+whole canvas, so the cursor moved a third further than the mouse vertically.
+
+- **Core: `dolphin_aim(port, x, y)`** (Input.cpp): where the player points on
+  the game's picture, -1..1 across and down; the pointer device's first
+  index reads it instead of the frontend's pointer (NaN for x lets go).
+  **`dolphin_aim_read(port, axis)`**: what the Wii Remote's Point group reads,
+  in thousandths (tests).
+- **Page:** `jlAim.point` calls it in Wii games, along with desktop Dolphin's
+  pointer calibration (bar above the TV, 10 cm, 25° yaw, 20° pitch).
+- **Checked** with mem2test in the arcade: canvas (0.5, 0.5) reads 0/0,
+  (0.75, 0.5) 500/0, the edges ±1000, (0.5, 0.25) 0/500 (the old way read
+  0/666 there).
+- **Widescreen:** the pointer's 25° across fits a 4:3 picture; in a 16:9
+  game (Super Mario Galaxy, measured from photos) the cursor went 4/3 as far
+  from the middle as the mouse. `dolphin_video_info(3)` reports the
+  picture's aspect (thousandths, `Libretro::frame_aspect`); the page scales
+  left/right by (4/3) / aspect and shapes the arcade's screen to it.
+
+## RetroAchievements (branch achievements, 2026-12-22)
+
+The web build runs Dolphin's own RetroAchievements client (docs/achievements.md):
+`USE_RETRO_ACHIEVEMENTS` on for EMSCRIPTEN (libretro builds turn it off),
+`Common/HttpRequest.cpp` gets a web version (a synchronous XMLHttpRequest from the
+calling worker, this site only, `X-Arcade: 1`), `DolphinLibretro/Boot.cpp` starts it from
+the page's `DOLPHIN_RA_USER` / `DOLPHIN_RA_HOST` (casual, a placeholder token the arcade's
+proxy swaps), and `Main.cpp` exports `dolphin_ra_events`, `dolphin_ra_summary` and
+`dolphin_http_stats`. Badges aren't fetched in the core (the page has them).
+
+- Found by `dolphin_http_stats`: the sign-in was queued (`client=1`) but never sent
+  (`sent=0`): boot's `CloseGame` emptied the queue. Now it only does with a game loaded.
+- Checked (arcade harness, colorbars.dol, a fake arcade API): the sign-in reaches the
+  proxy as a POST with `X-Arcade: 1`, as the linked username with the placeholder token;
+  the summary then has the player and their points. A `.dol` loads no achievements
+  (Dolphin hashes discs only), so a game's set and unlocks need a real disc.
